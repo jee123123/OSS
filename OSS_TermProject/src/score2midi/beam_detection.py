@@ -8,6 +8,7 @@ from statistics import median
 from typing import Callable
 
 import numpy as np
+from music21 import pitch
 from PIL import Image
 
 from score2midi.beam_image import (
@@ -33,6 +34,7 @@ class BeamNote:
     beam_count: int
     quarter_length: Fraction
     confidence: float
+    written_pitch: pitch.Pitch | None = None
 
 
 def detect_beamed_notes(

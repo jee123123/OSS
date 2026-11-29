@@ -8,21 +8,24 @@ import re
 import json
 import tempfile
 from copy import deepcopy
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
 from music21 import converter, stream
 from PIL.ImageQt import ImageQt
-from PySide6.QtCore import QBuffer, QIODevice, QPointF, QSettings, QSize, QThread, Qt, QUrl, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QSettings, QSignalBlocker, QSize, QThread, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QHeaderView,
     QHBoxLayout,
     QLabel,
@@ -44,7 +47,14 @@ from PySide6.QtWidgets import (
 )
 
 from score2midi.cli import convert_pages, rewrite_midi_tempo
-from score2midi.measure_edit import measure_pitches, rhythm_gaps, save_pitch_edit
+from score2midi.measure_edit import (
+    add_measure_pitch,
+    apply_rhythm_gaps,
+    measure_pitches,
+    measure_tracks,
+    rhythm_gaps,
+    save_pitch_edit,
+)
 from score2midi.measure_preview import render_measure_preview
 from score2midi.page_editor import (
     PageSpec,
@@ -55,8 +65,9 @@ from score2midi.page_editor import (
 from score2midi.measure_review import load_measure_image, load_measure_image_layout, reported_measures
 from score2midi.measure_retry import (
     RetryCandidate,
-    apply_retry_candidate,
+    measure_stats,
     recognize_measure_candidate,
+    replace_retried_measure,
 )
 from score2midi.navigation import NavigationPlan
 from score2midi.preprocess import preprocess_page
@@ -165,6 +176,9 @@ class Score2MidiWindow(QMainWindow):
         )
         self.current_output: Path | None = None
         self.result_score: stream.Score | None = None
+        self.edit_draft: stream.Score | None = None
+        self.edited_measures: set[int] = set()
+        self.edits_need_export = False
         self.result_navigation_plan: NavigationPlan | None = None
         self.converted_pages: list[PageSpec] = []
         self.review_status: dict[str, str] = {}
@@ -326,6 +340,10 @@ class Score2MidiWindow(QMainWindow):
         self.result_bpm_input.setRange(20, 300)
         self.result_bpm_input.setSuffix(" BPM")
         self.save_bpm_button = QPushButton("새 BPM으로 저장")
+        self.save_all_edits_button = QPushButton("전체 수정본 저장")
+        self.save_all_edits_button.setEnabled(False)
+        self.save_all_edits_button.clicked.connect(self.save_all_edits)
+        self.edit_draft_label = QLabel("보관한 수정 없음")
 
         self.audio_output = QAudioOutput(self)
         self.player = QMediaPlayer(self)
@@ -396,6 +414,10 @@ class Score2MidiWindow(QMainWindow):
         layout.addLayout(review_layout)
         layout.addLayout(preview_controls)
         layout.addLayout(review_buttons)
+        draft_controls = QHBoxLayout()
+        draft_controls.addWidget(self.edit_draft_label, 1)
+        draft_controls.addWidget(self.save_all_edits_button)
+        layout.addLayout(draft_controls)
         layout.addWidget(QLabel("변환 보고서"))
         layout.addWidget(self.report_view)
         layout.addWidget(self.new_conversion_button)
@@ -636,6 +658,7 @@ class Score2MidiWindow(QMainWindow):
     def conversion_succeeded(
         self, output: str, score: stream.Score, navigation_plan: NavigationPlan | None
     ) -> None:
+        self.clear_edit_draft()
         self.result_score = score
         self.result_navigation_plan = navigation_plan
         self.progress.setRange(0, 100)
@@ -694,7 +717,8 @@ class Score2MidiWindow(QMainWindow):
     def update_review_item(self, item: QListWidgetItem) -> None:
         issue = item.data(Qt.ItemDataRole.UserRole)
         status = self.review_status.get(str(issue.measure), "미검토")
-        item.setText(f"{issue.measure}마디 · {status}")
+        edited = " · 수정 보관" if issue.measure in self.edited_measures else ""
+        item.setText(f"{issue.measure}마디 · {status}{edited}")
 
     def show_problem_measure(
         self,
@@ -746,8 +770,9 @@ class Score2MidiWindow(QMainWindow):
         self.player.stop()
         self.stop_measure_preview()
         try:
+            source = score if score is not None else self.edit_draft
             wav = render_measure_preview(
-                score if score is not None else self.current_output.with_suffix(".musicxml"),
+                source if source is not None else self.current_output.with_suffix(".musicxml"),
                 measure,
                 self.result_bpm_input.value(),
                 include_neighbors=self.include_neighbors.isChecked(),
@@ -779,16 +804,14 @@ class Score2MidiWindow(QMainWindow):
             return
         measure = selected.data(Qt.ItemDataRole.UserRole).measure
         try:
-            source = self.result_score
-            if source is None:
-                source = converter.parse(str(self.current_output.with_suffix(".musicxml")))
-            draft = deepcopy(source)
+            draft = deepcopy(self.score_for_editing())
+            tracks = measure_tracks(draft, measure)
             entries = measure_pitches(draft, measure)
         except Exception as error:
             QMessageBox.warning(self, "마디 편집 실패", str(error))
             return
-        if not entries:
-            QMessageBox.information(self, "음높이 수정", "이 마디에는 편집할 음표가 없습니다.")
+        if not tracks:
+            QMessageBox.information(self, "음표·박자 수정", "선택한 마디의 오선을 찾을 수 없습니다.")
             return
 
         dialog = QDialog(self)
@@ -806,7 +829,7 @@ class Score2MidiWindow(QMainWindow):
         image_column.addWidget(marker_status)
         content.addLayout(image_column, 1)
 
-        positions = [None] * len(entries)
+        positions = {}
         pixmap = self.problem_preview.pixmap()
         try:
             image, image_layout = load_measure_image_layout(
@@ -816,36 +839,56 @@ class Score2MidiWindow(QMainWindow):
                 self.set_preview_image(picture, image)
                 pixmap = picture.pixmap()
                 scale_x, scale_y = pixmap.width() / image.width, pixmap.height() / image.height
-                for index, entry in enumerate(entries):
+                for entry in entries:
                     position = entry.original_image_position(image_layout)
                     if position is None:
                         continue
                     x, y = position
                     if 0 <= x < image.width and 0 <= y < image.height:
-                        positions[index] = QPointF(x * scale_x, y * scale_y)
+                        positions[id(entry.member)] = QPointF(x * scale_x, y * scale_y)
         except (OSError, ValueError, IndexError, StopIteration):
             pass
 
         table = QTableWidget(len(entries), 4)
-        table.setHorizontalHeaderLabels(["파트", "시작 위치 (박)", "길이 (박)", "음높이"])
+        table.setHorizontalHeaderLabels(["파트", "시작 위치 (박)", "길이 (박)", "계이름"])
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        initial_pitches = [entry.member.pitch.ps for entry in entries]
-        initial_timing = [entry.timing for entry in entries]
-        for row, entry in enumerate(entries):
-            part = f"파트 {entry.part_index}"
+        original = {
+            id(entry.member): (entry, entry.solfege_label, entry.timing) for entry in entries
+        }
+
+        def track_label(part_index, voice) -> str:
+            label = f"파트 {part_index}"
             if len(draft.parts) == 2:
-                part += " (위)" if entry.part_index == 1 else " (아래)"
-            if isinstance(entry.voice, stream.Voice):
-                part += f" · {entry.voice.id}"
-            pitch = entry.pitch_label
+                label += " (위)" if part_index == 1 else " (아래)"
+            if isinstance(voice, stream.Voice):
+                label += f" · 보이스 {voice.id}"
+            return label
+
+        def pitch_cell_text(entry) -> str:
+            value = f"{entry.solfege_label} ({entry.pitch_label})"
             if entry.member.tie is not None:
-                pitch += " (붙임줄)"
-            start, duration = entry.timing
-            for column, value in enumerate((part, str(start), str(duration), pitch)):
-                table.setItem(row, column, QTableWidgetItem(value))
+                return value + " · 붙임줄"
+            if id(entry.member) not in original:
+                return value + " · 추가"
+            return value
+
+        def fill_table(target_row: int) -> None:
+            with QSignalBlocker(table):
+                table.setRowCount(len(entries))
+                for row, entry in enumerate(entries):
+                    start, duration = entry.timing
+                    values = (
+                        track_label(entry.part_index, entry.voice),
+                        str(start), str(duration), pitch_cell_text(entry),
+                    )
+                    for column, value in enumerate(values):
+                        table.setItem(row, column, QTableWidgetItem(value))
+                table.setCurrentCell(target_row, 0)
+            update_controls()
+
         content.addWidget(table, 2)
         layout.addLayout(content)
 
@@ -861,6 +904,16 @@ class Score2MidiWindow(QMainWindow):
             field.setMaxLength(28)
             timing_controls.addWidget(field)
         timing_controls.addWidget(apply_timing)
+        pitch_input = QLineEdit()
+        pitch_input.setPlaceholderText("예: 도#4")
+        pitch_input.setMaximumWidth(100)
+        pitch_input.setMaxLength(16)
+        apply_pitch = QPushButton("계이름 적용")
+        apply_pitch.setAutoDefault(False)
+        timing_controls.addSpacing(12)
+        timing_controls.addWidget(QLabel("계이름"))
+        timing_controls.addWidget(pitch_input)
+        timing_controls.addWidget(apply_pitch)
         timing_controls.addStretch()
         layout.addLayout(timing_controls)
         timing_status = QLabel()
@@ -869,13 +922,15 @@ class Score2MidiWindow(QMainWindow):
 
         lower = QPushButton("반음 내리기")
         raise_pitch = QPushButton("반음 올리기")
+        add = QPushButton("음표 추가")
+        delete = QPushButton("선택 음표 삭제")
         listen = QPushButton("수정본 듣기")
         stop = QPushButton("정지")
-        save = QPushButton("수정본 저장")
-        close = QPushButton("닫기")
+        save = QPushButton("수정 내용 보관")
+        close = QPushButton("취소")
         save.setEnabled(False)
         controls = QHBoxLayout()
-        for button in (lower, raise_pitch, listen, stop, save, close):
+        for button in (lower, raise_pitch, add, delete, listen, stop, save, close):
             button.setAutoDefault(False)
             controls.addWidget(button)
         layout.addLayout(controls)
@@ -885,13 +940,21 @@ class Score2MidiWindow(QMainWindow):
             editable = row >= 0 and entries[row].member.tie is None
             lower.setEnabled(editable)
             raise_pitch.setEnabled(editable)
+            pitch_input.setEnabled(editable)
+            apply_pitch.setEnabled(editable)
+            pitch_input.setText(entries[row].solfege_label if row >= 0 else "")
+            delete.setEnabled(editable)
+            delete.setToolTip(
+                "붙임줄로 연결된 음은 삭제할 수 없습니다." if row >= 0 and not editable else ""
+            )
             can_change_timing = row >= 0 and not entries[row].event.duration.isGrace
             for widget in (start_input, duration_input, apply_timing):
                 widget.setEnabled(can_change_timing)
             start, duration = entries[row].timing if row >= 0 else ("", "")
             start_input.setText(str(start))
             duration_input.setText(str(duration))
-            position = positions[row] if row >= 0 else None
+            member_id = id(entries[row].member) if row >= 0 else None
+            position = positions.get(member_id)
             if not pixmap.isNull():
                 highlighted = pixmap.copy()
                 if position is not None:
@@ -902,13 +965,22 @@ class Score2MidiWindow(QMainWindow):
                     painter.drawEllipse(position, 7, 6)
                     painter.end()
                 picture.setPixmap(highlighted)
-            marker_status.setText(
-                "" if position is not None or row < 0 else "이 음표의 원본 위치를 찾을 수 없습니다."
-            )
+            if position is not None or member_id is None:
+                marker_status.clear()
+            elif member_id not in original:
+                marker_status.setText("직접 추가한 음표입니다.")
+            else:
+                marker_status.setText("이 음표의 원본 위치를 찾을 수 없습니다.")
             update_save_state()
 
         def changed_timing():
-            return [entry for entry, initial in zip(entries, initial_timing) if entry.timing != initial]
+            current_ids = {id(entry.member) for entry in entries}
+            edits = [
+                entry for entry in entries
+                if id(entry.member) not in original or entry.timing != original[id(entry.member)][2]
+            ]
+            edits.extend(entry for key, (entry, _, _) in original.items() if key not in current_ids)
+            return edits
 
         def update_save_state() -> None:
             edits = changed_timing()
@@ -917,6 +989,8 @@ class Score2MidiWindow(QMainWindow):
                 timing_status.setText(
                     f"마디 길이 {entries[row].bar_length}박 · 시작 위치 0부터 · 4분음표 = 1박"
                 )
+            else:
+                timing_status.setText("마디에 음표가 없습니다. 음표를 추가할 수 있습니다.")
             try:
                 rhythm_gaps(edits)
             except ValueError as error:
@@ -924,8 +998,7 @@ class Score2MidiWindow(QMainWindow):
                 save.setEnabled(False)
                 return
             save.setEnabled(bool(edits) or any(
-                entry.member.pitch.ps != initial
-                for entry, initial in zip(entries, initial_pitches)
+                original[id(entry.member)][1] != entry.solfege_label for entry in entries
             ))
 
         def change_timing() -> None:
@@ -951,52 +1024,111 @@ class Score2MidiWindow(QMainWindow):
                     table.item(i, 2).setText(str(duration))
             update_controls()
 
-        def shift(semitones: int) -> None:
+        def edit_pitch(semitones: int | None = None) -> None:
             row = table.currentRow()
             if row < 0:
                 return
             try:
-                entries[row].shift(semitones)
+                if semitones is None:
+                    entries[row].set_pitch_text(pitch_input.text())
+                else:
+                    entries[row].shift(semitones)
             except ValueError as error:
                 QMessageBox.information(dialog, "음높이 수정", str(error))
                 return
             self.stop_measure_preview()
-            table.item(row, 3).setText(entries[row].pitch_label)
+            pitch_input.setText(entries[row].solfege_label)
+            table.item(row, 3).setText(pitch_cell_text(entries[row]))
             update_save_state()
 
-        def save_draft() -> None:
-            suggested = self.current_output.with_name(
-                f"{self.current_output.stem}_마디{measure}_수정.mid"
-            )
-            filename, _ = QFileDialog.getSaveFileName(
-                dialog, "수정한 MIDI와 MusicXML 저장", str(suggested),
-                "MIDI 파일 (*.mid)", options=QFileDialog.Option.DontConfirmOverwrite,
-            )
-            if not filename:
+        def add_pitch() -> None:
+            row = table.currentRow()
+            selected_entry = entries[row] if row >= 0 else None
+            add_dialog = QDialog(dialog)
+            add_dialog.setWindowTitle("음표 추가")
+            form = QFormLayout(add_dialog)
+            track_input = QComboBox()
+            for index, (part_index, _, voice) in enumerate(tracks):
+                track_input.addItem(track_label(part_index, voice))
+                if selected_entry is not None and voice is selected_entry.voice:
+                    track_input.setCurrentIndex(index)
+            start, length = selected_entry.timing if selected_entry else (Fraction(0), Fraction(1, 4))
+            new_start = QLineEdit(str(start))
+            new_length = QLineEdit(str(length or Fraction(1, 4)))
+            new_pitch = QLineEdit()
+            new_pitch.setPlaceholderText("예: 도4, 파#4, 미♭3, C4")
+            form.addRow("오선 · 보이스", track_input)
+            form.addRow("계이름", new_pitch)
+            form.addRow("시작 위치 (박)", new_start)
+            form.addRow("길이 (박)", new_length)
+            for field in (new_start, new_length, new_pitch):
+                field.setMaxLength(28)
+            error_label = QLabel()
+            error_label.setWordWrap(True)
+            form.addRow(error_label)
+            choices = QDialogButtonBox()
+            choices.addButton("추가", QDialogButtonBox.ButtonRole.AcceptRole)
+            choices.addButton("취소", QDialogButtonBox.ButtonRole.RejectRole)
+            form.addRow(choices)
+
+            def insert_pitch() -> None:
+                try:
+                    onset = Fraction(new_start.text().strip())
+                    duration = Fraction(new_length.text().strip())
+                except (ValueError, ZeroDivisionError):
+                    error_label.setText("박자는 1/2 또는 0.5처럼 입력해 주세요.")
+                    return
+                try:
+                    added = add_measure_pitch(
+                        tracks[track_input.currentIndex()], new_pitch.text(), onset, duration,
+                    )
+                except ValueError as error:
+                    error_label.setText(str(error))
+                    return
+                self.stop_measure_preview()
+                entries[:] = measure_pitches(draft, measure)
+                fill_table(next(i for i, entry in enumerate(entries) if entry.member is added))
+                add_dialog.accept()
+
+            choices.accepted.connect(insert_pitch)
+            choices.rejected.connect(add_dialog.reject)
+            new_pitch.setFocus()
+            add_dialog.exec()
+            add_dialog.deleteLater()
+
+        def delete_pitch() -> None:
+            row = table.currentRow()
+            if row < 0:
                 return
-            output = Path(filename)
-            if output.suffix.lower() != ".mid":
-                output = output.with_suffix(".mid")
             try:
-                xml = save_pitch_edit(
-                    draft, output, self.result_bpm_input.value(), self.result_navigation_plan,
-                    timing_edits=changed_timing(),
-                )
-            except Exception as error:
-                QMessageBox.warning(dialog, "수정본 저장 실패", str(error))
+                entries[row].delete()
+            except ValueError as error:
+                timing_status.setText(str(error))
                 return
             self.stop_measure_preview()
-            QMessageBox.information(dialog, "수정본 저장 완료", f"{output}\n{xml}")
+            entries[:] = measure_pitches(draft, measure)
+            fill_table(min(row, len(entries) - 1))
+
+        def save_draft() -> None:
+            try:
+                apply_rhythm_gaps(rhythm_gaps(changed_timing()))
+            except Exception as error:
+                QMessageBox.warning(dialog, "수정 내용 보관 실패", str(error))
+                return
+            self.keep_measure_edit(measure, draft)
             dialog.accept()
 
         table.currentItemChanged.connect(update_controls)
-        table.setCurrentCell(0, 0)
-        update_controls()
+        fill_table(0 if entries else -1)
         apply_timing.clicked.connect(change_timing)
         start_input.returnPressed.connect(change_timing)
         duration_input.returnPressed.connect(change_timing)
-        lower.clicked.connect(lambda: shift(-1))
-        raise_pitch.clicked.connect(lambda: shift(1))
+        apply_pitch.clicked.connect(lambda: edit_pitch())
+        pitch_input.returnPressed.connect(edit_pitch)
+        lower.clicked.connect(lambda: edit_pitch(-1))
+        raise_pitch.clicked.connect(lambda: edit_pitch(1))
+        add.clicked.connect(add_pitch)
+        delete.clicked.connect(delete_pitch)
         listen.clicked.connect(lambda: self.play_measure_preview(measure, score=draft))
         stop.clicked.connect(self.stop_measure_preview)
         save.clicked.connect(save_draft)
@@ -1007,6 +1139,79 @@ class Score2MidiWindow(QMainWindow):
         finally:
             self.stop_measure_preview()
             dialog.deleteLater()
+
+    def score_for_editing(self) -> stream.Score:
+        if self.edit_draft is not None:
+            return self.edit_draft
+        if self.result_score is not None:
+            return self.result_score
+        if self.current_output is None:
+            raise ValueError("편집할 변환 결과가 없습니다.")
+        return converter.parse(str(self.current_output.with_suffix(".musicxml")))
+
+    def keep_measure_edit(self, measure: int, draft: stream.Score) -> None:
+        self.edit_draft = draft
+        self.edited_measures.add(measure)
+        self.edits_need_export = True
+        self.update_edit_draft_status()
+
+    def update_edit_draft_status(self) -> None:
+        count = len(self.edited_measures)
+        if self.edits_need_export:
+            status = f"{count}마디 수정 보관 중 · 아직 파일로 저장하지 않음"
+        elif count:
+            status = f"{count}마디 수정본 저장 완료"
+        else:
+            status = "보관한 수정 없음"
+        self.edit_draft_label.setText(status)
+        self.save_all_edits_button.setEnabled(bool(count))
+        self.save_bpm_button.setText("원본을 새 BPM으로 저장" if count else "새 BPM으로 저장")
+        for row in range(self.problem_list.count()):
+            self.update_review_item(self.problem_list.item(row))
+
+    def clear_edit_draft(self) -> None:
+        self.edit_draft = None
+        self.edited_measures.clear()
+        self.edits_need_export = False
+        self.update_edit_draft_status()
+
+    def save_all_edits(self) -> bool:
+        if self.current_output is None or self.edit_draft is None:
+            return False
+        suggested = self.current_output.with_name(f"{self.current_output.stem}_전체수정.mid")
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "전체 수정본 저장", str(suggested),
+            "MIDI 파일 (*.mid)", options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not filename:
+            return False
+        output = Path(filename)
+        if output.suffix.lower() != ".mid":
+            output = output.with_suffix(".mid")
+        try:
+            xml = save_pitch_edit(
+                self.edit_draft, output, self.result_bpm_input.value(), self.result_navigation_plan,
+            )
+        except Exception as error:
+            QMessageBox.warning(self, "전체 수정본 저장 실패", str(error))
+            return False
+        self.edits_need_export = False
+        self.update_edit_draft_status()
+        QMessageBox.information(self, "전체 수정본 저장 완료", f"{output}\n{xml}")
+        return True
+
+    def can_leave_edit_session(self) -> bool:
+        if not self.edits_need_export:
+            return True
+        buttons = QMessageBox.StandardButton
+        choice = QMessageBox.question(
+            self, "보관한 수정 내용",
+            "파일로 저장하지 않은 수정이 있습니다. 나가기 전에 전체 수정본을 저장할까요?",
+            buttons.Save | buttons.Discard | buttons.Cancel, buttons.Cancel,
+        )
+        if choice == buttons.Save:
+            return self.save_all_edits()
+        return choice == buttons.Discard
 
     def set_review_status(self, status: str) -> None:
         item = self.problem_list.currentItem()
@@ -1090,29 +1295,22 @@ class Score2MidiWindow(QMainWindow):
     def measure_retry_succeeded(self, retry: RetryCandidate) -> None:
         if self.current_output is None:
             return
+        if self.edit_draft is not None:
+            retry = replace(retry, current=measure_stats(
+                self.edit_draft, retry.measure, retry.local_number,
+            ))
         if not self.confirm_retry_candidate(retry):
             status = "다시 인식" if retry.safe else "재인식 결과 적용 불가"
             self.review_status_label.setText(f"검토 상태: {status}")
             return
         try:
-            self.result_score = apply_retry_candidate(
-                self.current_output.with_suffix(".musicxml"),
-                self.current_output,
-                retry,
-                self.result_bpm_input.value(),
-                self.result_navigation_plan,
-            )
+            draft = deepcopy(self.score_for_editing())
+            replace_retried_measure(draft, retry)
         except Exception as error:
             QMessageBox.critical(self, "재인식 결과 적용 실패", str(error))
             return
 
-        self.review_status[str(retry.measure)] = "정상"
-        self.current_output.with_suffix(".review.json").write_text(
-            json.dumps(self.review_status, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        output = self.current_output
-        self.show_result(output)
+        self.keep_measure_edit(retry.measure, draft)
         for row in range(self.problem_list.count()):
             item = self.problem_list.item(row)
             if item.data(Qt.ItemDataRole.UserRole).measure == retry.measure:
@@ -1120,8 +1318,8 @@ class Score2MidiWindow(QMainWindow):
                 break
         QMessageBox.information(
             self,
-            "재인식 적용 완료",
-            f"{retry.measure}마디를 교체하고 MIDI를 다시 저장했습니다.",
+            "재인식 결과 보관",
+            f"{retry.measure}마디 수정 내용을 보관했습니다.",
         )
 
     def measure_retry_failed(self, error: str) -> None:
@@ -1137,6 +1335,9 @@ class Score2MidiWindow(QMainWindow):
             self.player.play()
 
     def start_new_conversion(self) -> None:
+        if not self.can_leave_edit_session():
+            return
+        self.clear_edit_draft()
         self.stop_measure_preview()
         self.player.stop()
         self.pages.setCurrentWidget(self.input_page)
@@ -1214,6 +1415,9 @@ class Score2MidiWindow(QMainWindow):
                 "변환 중",
                 "변환이 끝난 뒤 프로그램을 닫아주세요.",
             )
+            event.ignore()
+            return
+        if not self.can_leave_edit_session():
             event.ignore()
             return
         self.player.stop()

@@ -20,6 +20,7 @@ from score2midi.preprocess import (
     preprocess_pdf,
 )
 from score2midi.part_consolidation import consolidate_split_piano_parts
+from score2midi.pitch_validation import verify_recognized_pitches
 from score2midi.rhythm_corrector import correct_rhythm
 from score2midi.timing_guard import stabilize_note_timing
 from score2midi.rhythm_recovery import recover_missing_short_notes
@@ -250,6 +251,7 @@ def convert_pages(
         )
         score = converter.parse(str(primary_musicxml))
         conversion_warnings = [model_warning] if model_warning else []
+        conversion_warnings.extend(verify_recognized_pitches(score, input_document, primary_musicxml))
         review_warnings: list[str] = []
         beam_sources = [(input_document, primary_musicxml)]
 
@@ -261,6 +263,7 @@ def convert_pages(
                     audiveris_command,
                 )
                 extended_score = converter.parse(str(extended_musicxml))
+                verify_recognized_pitches(extended_score, extended_document, extended_musicxml)
                 conversion_warnings.extend(
                     recover_missing_short_notes(score, extended_score)
                 )
@@ -301,6 +304,9 @@ def convert_pages(
                 )
                 high_resolution_score = converter.parse(
                     str(high_resolution_musicxml)
+                )
+                verify_recognized_pitches(
+                    high_resolution_score, high_resolution_document, high_resolution_musicxml
                 )
                 correct_rhythm(high_resolution_score)
                 conversion_warnings.extend(

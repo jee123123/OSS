@@ -6,14 +6,39 @@ from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+import re
 from shutil import copyfileobj
 from tempfile import TemporaryDirectory
 
-from music21 import beam, chord, clef, defaults, harmony, note, stream
+from music21 import beam, chord, clef, defaults, harmony, note, pitch, stream
 
 from score2midi.cli import _force_piano, _set_tempo
 from score2midi.measure_review import MeasureImageLayout
 from score2midi.navigation import NavigationPlan, prepare_playback_score
+
+MeasureTrack = tuple[int, stream.Measure, stream.Stream]
+SOLFEGE = dict(zip("CDEFGAB", "도레미파솔라시"))
+_STEPS_BY_NAME = {name: step for step, name in SOLFEGE.items()}
+
+
+def parse_pitch_text(value: str, default_octave: int | None = None) -> pitch.Pitch:
+    value = value.strip().replace("샵", "#").replace("플랫", "b")
+    value = value.replace("♯", "#").replace("♭", "b")
+    match = re.fullmatch(r"([A-Ga-g도레미파솔라시])\s*(#{1,2}|b{1,2}|♮)?\s*(-?[0-9])?", value)
+    if match is None:
+        raise ValueError("음을 도4, 파#4, 미♭3 또는 C4처럼 입력해 주세요.")
+    step, accidental, octave = match.groups()
+    if octave is None and default_octave is None:
+        raise ValueError("새 음표에는 도4처럼 옥타브도 입력해 주세요.")
+    target = pitch.Pitch(_STEPS_BY_NAME.get(step, step.upper()))
+    target.octave = int(octave) if octave is not None else default_octave
+    if accidental:
+        target.accidental = {"#": "sharp", "##": "double-sharp", "b": "flat", "bb": "double-flat", "♮": "natural"}[
+            accidental
+        ]
+    if not 0 <= target.ps <= 127:
+        raise ValueError("MIDI 음높이 범위를 벗어났습니다.")
+    return target
 
 
 @dataclass(frozen=True)
@@ -25,13 +50,31 @@ class MeasurePitch:
     voice: stream.Stream
 
     @property
+    def _pitch_suffix(self) -> str:
+        current = self.member.pitch
+        accidental = current.accidental
+        modifier = "" if accidental is None else accidental.modifier
+        if accidental is not None and accidental.name == "natural":
+            modifier = "♮"
+        return modifier.replace("-", "♭").replace("#", "♯") + str(current.implicitOctave)
+
+    @property
     def pitch_label(self) -> str:
-        return self.member.pitch.nameWithOctave.replace("-", "♭").replace("#", "♯")
+        return self.member.pitch.step + self._pitch_suffix
+
+    @property
+    def solfege_label(self) -> str:
+        return SOLFEGE[self.member.pitch.step] + self._pitch_suffix
 
     def shift(self, semitones: int) -> None:
+        self._set_pitch(self.member.pitch.transpose(semitones))
+
+    def set_pitch_text(self, value: str) -> None:
+        self._set_pitch(parse_pitch_text(value, self.member.pitch.implicitOctave))
+
+    def _set_pitch(self, target: pitch.Pitch) -> None:
         if self.member.tie is not None:
             raise ValueError("붙임줄로 연결된 음은 이 창에서 바꿀 수 없습니다.")
-        target = self.member.pitch.transpose(semitones)
         if not 0 <= target.ps <= 127:
             raise ValueError("MIDI 음높이 범위를 벗어났습니다.")
         if isinstance(self.event, chord.Chord) and any(
@@ -65,17 +108,31 @@ class MeasurePitch:
     def change_timing(self, start: Fraction, length: Fraction) -> None:
         if self.event.duration.isGrace:
             raise ValueError("꾸밈음의 박자는 이 창에서 바꿀 수 없습니다.")
+        self.validate_timing(start, length, self.timing)
+        self.voice.setElementOffset(self.event, start - self.voice_offset)
+        self.event.quarterLength = length
+
+    def validate_timing(
+        self, start: Fraction, length: Fraction,
+        previous: tuple[Fraction | None, Fraction | None] = (None, None),
+    ) -> None:
         if start < self.voice_offset or length <= 0:
             raise ValueError(f"시작 위치는 {self.voice_offset} 이상, 길이는 0보다 커야 합니다.")
         if start + length > self.bar_length:
             raise ValueError(f"음표가 {self.bar_length}박인 마디를 벗어납니다.")
         if any(
             value != old and defaults.divisionsPerQuarter % value.denominator
-            for value, old in zip((start, length), self.timing)
+            for value, old in zip((start, length), previous)
         ):
             raise ValueError("저장할 수 있는 박자 값을 입력해 주세요. 셋잇단음표는 1/3처럼 입력할 수 있습니다.")
-        self.voice.setElementOffset(self.event, start - self.voice_offset)
-        self.event.quarterLength = length
+
+    def delete(self) -> None:
+        if self.member.tie is not None:
+            raise ValueError("붙임줄로 연결된 음은 이 창에서 삭제할 수 없습니다.")
+        if isinstance(self.event, chord.Chord) and len(self.event.notes) > 1:
+            self.event.remove(self.member)
+        else:
+            self.voice.remove(self.event)
 
     def original_image_position(
         self, layout: MeasureImageLayout,
@@ -96,24 +153,74 @@ class MeasurePitch:
         return layout.note_position(staff, float(x), steps)
 
 
-def measure_pitches(score: stream.Score, number: int) -> list[MeasurePitch]:
-    pitches = []
+def measure_tracks(score: stream.Score, number: int) -> list[MeasureTrack]:
+    tracks = []
     for part_index, part in enumerate(score.parts, 1):
         measure = part.measure(number)
         if measure is None:
             continue
-        for voice in (measure, *measure.getElementsByClass(stream.Voice)):
-            for event in voice.notes:
-                if isinstance(event, harmony.Harmony):
-                    continue
-                if isinstance(event, note.Note):
-                    pitches.append(MeasurePitch(part_index, measure, event, event, voice))
-                elif isinstance(event, chord.Chord):
-                    pitches.extend(
-                        MeasurePitch(part_index, measure, event, member, voice)
-                        for member in event.notes
-                    )
+        voices = list(measure.voices)
+        if not voices or any(not isinstance(event, harmony.Harmony) for event in measure.notes):
+            tracks.append((part_index, measure, measure))
+        tracks.extend((part_index, measure, voice) for voice in voices)
+    return tracks
+
+
+def measure_pitches(score: stream.Score, number: int) -> list[MeasurePitch]:
+    pitches = []
+    for part_index, measure, voice in measure_tracks(score, number):
+        for event in voice.notes:
+            if isinstance(event, harmony.Harmony):
+                continue
+            if isinstance(event, note.Note):
+                pitches.append(MeasurePitch(part_index, measure, event, event, voice))
+            elif isinstance(event, chord.Chord):
+                pitches.extend(
+                    MeasurePitch(part_index, measure, event, member, voice)
+                    for member in event.notes
+                )
     return pitches
+
+
+def add_measure_pitch(
+    track: MeasureTrack, name: str, start: Fraction, length: Fraction,
+) -> note.Note:
+    new_pitch = parse_pitch_text(name)
+
+    part_index, measure, voice = track
+    added = note.Note(new_pitch, quarterLength=length if length > 0 else 1)
+    entry = MeasurePitch(part_index, measure, added, added, voice)
+    entry.validate_timing(start, length)
+    overlapping = []
+    for event in voice.notes:
+        if isinstance(event, harmony.Harmony) or event.quarterLength <= 0:
+            continue
+        onset = Fraction(event.getOffsetBySite(voice)) + entry.voice_offset
+        duration = Fraction(event.quarterLength)
+        if onset < start + length and start < onset + duration:
+            overlapping.append((event, onset, duration))
+
+    if not overlapping:
+        voice.insert(start - entry.voice_offset, added)
+        return added
+
+    event, onset, duration = overlapping[0]
+    if len(overlapping) != 1 or (onset, duration) != (start, length):
+        raise ValueError("같은 보이스의 음표와 겹칩니다. 시작 위치나 길이를 조정해 주세요.")
+    if not isinstance(event, (note.Note, chord.Chord)):
+        raise ValueError("선택한 위치의 음표에 화음을 추가할 수 없습니다.")
+    members = event.notes if isinstance(event, chord.Chord) else (event,)
+    if any(member.pitch.midi == new_pitch.midi for member in members):
+        raise ValueError("이 위치에 같은 높이의 음표가 이미 있습니다.")
+
+    if isinstance(event, chord.Chord):
+        event.add(added, runSort=False)
+    else:
+        replacement = chord.Chord([event, added], duration=deepcopy(event.duration))
+        for attribute in ("articulations", "beams", "expressions", "lyrics", "stemDirection", "style"):
+            setattr(replacement, attribute, deepcopy(getattr(event, attribute)))
+        voice.replace(event, replacement, allDerived=False)
+    return added
 
 
 def _neighbor_tied_pitches(entry: MeasurePitch, *, previous: bool) -> set[int]:

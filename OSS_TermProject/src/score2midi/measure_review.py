@@ -13,8 +13,7 @@ from score2midi.beam_image import (
     _bands,
     _gray_array,
     _ink_mask,
-    deduplicate_staff_lines,
-    detect_staff_lines,
+    match_page_staves,
 )
 from score2midi.beam_layout import (
     _measure_regions,
@@ -125,17 +124,8 @@ def load_measure_image_layout(
 
     expected_count = len(page_rows) * staff_count
     with load_page_image(pages[region.page - 1], dpi=dpi) as image:
-        # A long horizontal run excludes beams that otherwise merge into staff lines.
-        for minimum_line_ratio in (0.125, 0.05):
-            staves = deduplicate_staff_lines(
-                detect_staff_lines(image, minimum_line_ratio=minimum_line_ratio),
-                expected_count,
-            )
-            if len(staves) == expected_count and all(
-                upper[-1] < lower[0] for upper, lower in zip(staves, staves[1:])
-            ):
-                break
-        else:
+        staves = match_page_staves(image, expected_count)
+        if not staves:
             raise ValueError("원본 페이지에서 악보 줄의 위치를 확인하지 못했습니다.")
 
         row_staves = staves[row_index * staff_count:(row_index + 1) * staff_count]

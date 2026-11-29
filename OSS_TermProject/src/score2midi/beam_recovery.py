@@ -35,6 +35,7 @@ from score2midi.beam_layout import (
     _measure_regions,
     _staff_bounds,
 )
+from score2midi.pitch_recognition import recovered_pitch_reader
 
 def _has_complete_timeline(
     container: stream.Stream,
@@ -130,7 +131,10 @@ def _apply_beam_groups(
                 used_events.add(id(event))
                 adjusted += 1
             else:
-                event = note.Note(candidate.midi_pitch)
+                event = note.Note(
+                    deepcopy(candidate.written_pitch)
+                    if candidate.written_pitch is not None else candidate.midi_pitch
+                )
                 added += 1
 
             event.duration.quarterLength = duration
@@ -270,12 +274,14 @@ def recover_unplaced_beamed_notes(
             system_start = min(item.x for item in system_regions)
             system_width = sum(item.width for item in system_regions)
             staff_left, staff_right = _staff_bounds(page, staff)
+            if system_width <= 0 or staff_right <= staff_left:
+                continue
             scale = (staff_right - staff_left) / system_width
             left = staff_left + (region.x - system_start) * scale
             right = left + region.width * scale
-            clef_name = "treble" if part_number == 1 else "bass"
-            key_signature = measure.getContextByClass("KeySignature")
-            sharps = key_signature.sharps if key_signature else 0
+            pitch_at = recovered_pitch_reader(measure, staff, left, scale)
+            if pitch_at is None:
+                continue
             spacing = float(median(np.diff(staff)))
             x_tolerance = spacing / scale * 0.65
             anchors = _measure_anchors(measure)
@@ -311,18 +317,16 @@ def recover_unplaced_beamed_notes(
                 )
 
             groups = []
-            for group in detect_beamed_note_groups(
-                    page,
-                    staff,
-                    clef_name,
-                    sharps,
-                ):
-                candidates = [
-                    candidate
-                    for candidate in group
-                    if left <= candidate.x <= right
-                    and is_notehead_candidate(candidate)
-                ]
+            for group in detect_beamed_note_groups(page, staff):
+                candidates = []
+                for candidate in group:
+                    if not left <= candidate.x <= right or not is_notehead_candidate(candidate):
+                        continue
+                    written = pitch_at(candidate.x, candidate.y)
+                    if written is not None:
+                        candidates.append(replace(
+                            candidate, midi_pitch=written.midi, written_pitch=written
+                        ))
                 if (
                     len(candidates) >= 2
                     and sum(item.confidence for item in candidates)

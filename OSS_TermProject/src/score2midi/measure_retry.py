@@ -16,6 +16,7 @@ from score2midi.cli import _force_piano, _run_audiveris, _set_tempo
 from score2midi.navigation import NavigationPlan, prepare_playback_score
 from score2midi.page_editor import PageSpec, load_page_image
 from score2midi.preprocess import preprocess_page
+from score2midi.pitch_validation import verify_recognized_pitches
 from score2midi.rhythm_corrector import correct_rhythm
 
 
@@ -119,6 +120,7 @@ def recognize_measure_candidate(
 
         recognized, _ = _run_audiveris(document, directory / "audiveris", audiveris)
         candidate_score = converter.parse(str(recognized))
+        verify_recognized_pitches(candidate_score, document, recognized)
         if len(candidate_score.parts) != len(current_score.parts):
             raise ValueError(
                 "재인식 결과의 오른손·왼손 구조가 기존 결과와 달라 "
@@ -174,14 +176,7 @@ def recognize_measure_candidate(
     )
 
 
-def apply_retry_candidate(
-    current_musicxml: Path,
-    midi_output: Path,
-    retry: RetryCandidate,
-    bpm: int,
-    navigation_plan: NavigationPlan | None = None,
-) -> stream.Score:
-    score = converter.parse(str(current_musicxml))
+def replace_retried_measure(score: stream.Score, retry: RetryCandidate) -> None:
     candidate_score = converter.parse(str(retry.musicxml))
     if len(score.parts) != len(candidate_score.parts):
         raise ValueError("재인식 결과의 파트 구성이 달라 적용할 수 없습니다.")
@@ -206,6 +201,16 @@ def apply_retry_candidate(
         part.remove(current)
         part.insert(offset, replacement)
 
+
+def apply_retry_candidate(
+    current_musicxml: Path,
+    midi_output: Path,
+    retry: RetryCandidate,
+    bpm: int,
+    navigation_plan: NavigationPlan | None = None,
+) -> stream.Score:
+    score = converter.parse(str(current_musicxml))
+    replace_retried_measure(score, retry)
     correct_rhythm(score)
     _set_tempo(score, bpm)
     _force_piano(score)

@@ -157,6 +157,19 @@ def deduplicate_staff_lines(
     return [min(cluster, key=irregularity) for cluster in clusters]
 
 
+def match_page_staves(image: Image.Image, expected_count: int) -> list[tuple[int, int, int, int, int]]:
+    # Long runs exclude beams that otherwise merge into staff lines.
+    for ratio in (0.125, 0.05):
+        staves = deduplicate_staff_lines(
+            detect_staff_lines(image, minimum_line_ratio=ratio), expected_count
+        )
+        if len(staves) == expected_count and all(
+            upper[-1] < lower[0] for upper, lower in zip(staves, staves[1:])
+        ):
+            return staves
+    return []
+
+
 def detect_leading_eighth_rest(
     image: Image.Image | np.ndarray,
     staff_lines: tuple[int, int, int, int, int],
