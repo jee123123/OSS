@@ -98,6 +98,24 @@ Audiveris가 다른 위치에 설치되어 있으면 `--audiveris` 뒤에 해당
 
 저작권과 배포 허가가 확인되지 않은 악보 이미지는 저장소에 포함하지 않습니다. 시험하려면 사용 권한이 있거나 배포가 허용된 악보 이미지를 `samples` 폴더에 직접 넣어 사용하세요. `samples`와 `outputs`의 내용은 `.gitignore`에 따라 Git에 추가되지 않습니다.
 
+## 악보 인식 정확도 비교
+
+프로젝트 폴더에서 아래 명령을 실행하면 `tests/recognition_scores`의 자작 피아노 악보 3개를 음높이 보정을 끄고 한 번, 켜고 한 번 변환합니다.
+
+```powershell
+python -m score2midi.recognition_check --audiveris "C:\Program Files\Audiveris\Audiveris.exe"
+```
+
+`outputs/recognition-check.txt`에서 저장된 MusicXML의 음높이, 시작 위치, 길이를 정답과 비교한 결과를 확인할 수 있습니다. 차이가 나면 마디와 손을 표시합니다. 4분음표를 1박으로 세며 시작 위치는 각 마디의 첫 박에서 0입니다. MIDI의 반복음이 따로 들리도록 두는 짧은 간격도 정답에 반영합니다.
+
+각 악보의 1마디에는 정답, Audiveris 최초 인식, Score2MIDI 최종 결과를 시작 위치별로 비교하는 표도 표시됩니다. 표에는 음표와 쉼표가 모두 포함되며, 최종 열은 음높이 보정을 켠 변환 결과입니다. 아래 명령으로 8분쉼표와 16분음표 샘플만 검사할 수 있습니다. 다른 마디를 확인하려면 `--measure`에 마디 번호를 지정하세요.
+
+```powershell
+python -m score2midi.recognition_check --audiveris "C:\Program Files\Audiveris\Audiveris.exe" --sample 02-eighth-rest-and-beams --measure 1
+```
+
+다른 악보로 비교하려면 같은 이름의 PNG와 정답 MusicXML을 한 폴더에 두고 `--fixtures`에 그 폴더를 지정하세요. 보고서 경로는 `--output`으로 바꿀 수 있습니다. 기본 샘플은 높은음자리표·낮은음자리표와 임시표, 8분쉼표와 빔으로 묶인 16분음표, 3/8·6/8 박자 전환과 연타를 확인합니다.
+
 ## 라이선스
 
 이 저장소의 Score2MIDI 코드는 MIT License로 배포합니다. 자세한 내용은 [LICENSE](LICENSE)를 확인하세요.

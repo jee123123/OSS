@@ -6,12 +6,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from music21 import converter, instrument, stream, tempo
 from PIL import Image, ImageChops
 
 from score2midi.articulation import separate_repeated_notes
+from score2midi.beam_prefix import recover_leading_rest_beams
 from score2midi.beam_recovery import recover_unplaced_beamed_notes
 from score2midi.navigation import NavigationPlan, prepare_playback_score
 from score2midi.navigation_vision import detect_navigation_plan
@@ -161,6 +163,9 @@ def convert_pages(
     audiveris: str,
     bpm: int = 120,
     note_model: Path | None = DEFAULT_NOTE_MODEL,
+    *,
+    verify_pitches: bool = True,
+    on_initial_score: Callable[[stream.Score], None] | None = None,
 ) -> tuple[stream.Score, NavigationPlan | None]:
     """Convert ordered score pages into one MIDI file."""
     if not images:
@@ -250,8 +255,13 @@ def convert_pages(
             audiveris_command,
         )
         score = converter.parse(str(primary_musicxml))
+        if on_initial_score is not None:
+            on_initial_score(score)
         conversion_warnings = [model_warning] if model_warning else []
-        conversion_warnings.extend(verify_recognized_pitches(score, input_document, primary_musicxml))
+        if verify_pitches:
+            conversion_warnings.extend(
+                verify_recognized_pitches(score, input_document, primary_musicxml)
+            )
         review_warnings: list[str] = []
         beam_sources = [(input_document, primary_musicxml)]
 
@@ -263,7 +273,8 @@ def convert_pages(
                     audiveris_command,
                 )
                 extended_score = converter.parse(str(extended_musicxml))
-                verify_recognized_pitches(extended_score, extended_document, extended_musicxml)
+                if verify_pitches:
+                    verify_recognized_pitches(extended_score, extended_document, extended_musicxml)
                 conversion_warnings.extend(
                     recover_missing_short_notes(score, extended_score)
                 )
@@ -305,9 +316,10 @@ def convert_pages(
                 high_resolution_score = converter.parse(
                     str(high_resolution_musicxml)
                 )
-                verify_recognized_pitches(
-                    high_resolution_score, high_resolution_document, high_resolution_musicxml
-                )
+                if verify_pitches:
+                    verify_recognized_pitches(
+                        high_resolution_score, high_resolution_document, high_resolution_musicxml
+                    )
                 correct_rhythm(high_resolution_score)
                 conversion_warnings.extend(
                     recover_missing_short_notes(
@@ -324,8 +336,16 @@ def convert_pages(
                     f"계속했습니다: {error}"
                 )
 
+        recovered_chords = set()
         try:
-            recovered_chords = set()
+            prefix_warnings, recovered_chords = recover_leading_rest_beams(
+                score, input_document, primary_musicxml
+            )
+            conversion_warnings.extend(prefix_warnings)
+        except (OSError, ValueError, IndexError, StopIteration) as error:
+            conversion_warnings.append(f"첫 쉼표와 빔의 보조 복구를 건너뛰었습니다. {error}")
+
+        try:
             for beam_document, beam_musicxml in beam_sources:
                 remaining_chords = unplaced_chords - recovered_chords
                 if not remaining_chords:
@@ -340,7 +360,6 @@ def convert_pages(
                 recovered_chords.update(recovered)
                 conversion_warnings.extend(beam_warnings)
         except (OSError, ValueError, IndexError, StopIteration) as error:
-            recovered_chords = set()
             conversion_warnings.append(
                 f"빔 음표 보조 복구를 건너뛰었습니다: {error}"
             )
