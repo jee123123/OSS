@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from fractions import Fraction
 from operator import attrgetter
@@ -14,8 +15,9 @@ from xml.etree.ElementTree import ParseError
 from music21 import chord, converter, harmony, note, pitch
 from music21.exceptions21 import Music21Exception
 
-from score2midi.articulation import separate_repeated_notes
 from score2midi.cli import convert_pages
+from score2midi.midi_check import read_midi_notes
+from score2midi.navigation import prepare_playback_score
 
 REST_PITCH = -1
 
@@ -132,6 +134,46 @@ def _comparison(label: str, expected: Counter[Event], actual: Counter[Event]) ->
     )
 
 
+def _midi_reference(reference):
+    playback, _ = prepare_playback_score(reference)
+    for part in playback.parts:
+        for number, measure in enumerate(part.getElementsByClass("Measure"), 1):
+            measure.number = number
+    return playback
+
+
+def midi_comparison(
+    reference, expected: Counter[Event], path: Path,
+) -> tuple[Counter[Event], Counter[Event], list[str]]:
+    ticks, notes, issues = read_midi_notes(path)
+    measures = list(reference.parts[0].getElementsByClass("Measure"))
+    if not measures:
+        raise ValueError("정답 악보에서 MIDI와 대조할 마디를 찾을 수 없습니다.")
+
+    starts = [Fraction(measure.offset) for measure in measures]
+    last = measures[-1]
+    duration = Fraction(last.barDuration.quarterLength) - Fraction(last.paddingLeft) - Fraction(last.paddingRight)
+    boundaries = [round(start * ticks) for start in (*starts, starts[-1] + duration)]
+
+    rounded = Counter()
+    for event, count in expected.items():
+        index = event.measure - 1
+        start_tick = round((starts[index] + event.start) * ticks)
+        rounded[event._replace(
+            start=Fraction(start_tick - boundaries[index], ticks),
+            length=Fraction(round(event.length * ticks), ticks),
+        )] += count
+
+    actual: Counter[Event] = Counter()
+    for part, pitch_number, start, length in notes:
+        index = max(0, bisect_right(boundaries, start) - 1)
+        actual[Event(
+            index + 1, part, Fraction(start - boundaries[index], ticks),
+            Fraction(length, ticks), pitch_number,
+        )] += 1
+    return rounded, actual, issues
+
+
 def run_checks(
     fixtures: Path, audiveris: str, scratch: Path, *, sample: str | None = None, measure: int = 1,
 ) -> tuple[str, bool]:
@@ -145,6 +187,7 @@ def run_checks(
         "저장된 MusicXML의 마디별 음높이, 시작 위치, 길이를 정답과 비교했습니다.",
         "박 수는 4분음표를 1박으로 계산하며 시작 위치는 마디 안에서 0부터 셉니다.",
         "단계별 표는 음높이 보정을 켠 변환을 보여주며, 괄호는 길이, —는 해당 시작 위치에 항목 없음입니다.",
+        "MIDI 검사는 정답 악보의 재생 순서와 마디 시작 시각을 기준으로 양손을 대조합니다.",
     ]
     failures = 0
     total_fixed = total_regressed = 0
@@ -158,16 +201,18 @@ def run_checks(
                 raise FileNotFoundError(f"정답 MusicXML을 찾을 수 없습니다. {expected_file}")
             reference = converter.parse(str(expected_file))
             reference_measure = score_events(reference, measure_number=measure, include_rests=True)
-            separate_repeated_notes(reference)
             expected = score_events(reference)
             if not expected:
                 raise ValueError("정답 악보에 비교할 음표가 없습니다.")
+            playback = _midi_reference(reference)
+            expected_playback = score_events(playback)
             initial_measure: Counter[Event] = Counter()
 
             def record_initial(score) -> None:
                 initial_measure.update(score_events(score, measure_number=measure, include_rests=True))
 
             modes = {}
+            midi_modes = {}
             for enabled in (False, True):
                 midi_file = scratch / f"{image.stem}-{enabled}.mid"
                 convert_pages(
@@ -176,6 +221,7 @@ def run_checks(
                 )
                 converted = converter.parse(str(midi_file.with_suffix(".musicxml")))
                 modes[enabled] = score_events(converted)
+                midi_modes[enabled] = midi_comparison(playback, expected_playback, midi_file)
                 if enabled:
                     final_measure = score_events(converted, measure_number=measure, include_rests=True)
         except (OSError, RuntimeError, ValueError, Music21Exception, ParseError) as error:
@@ -200,6 +246,14 @@ def run_checks(
         total_regressed += regressed.total()
         lines.append(f"새로 맞은 정답 {fixed.total()}개 · 새로 틀린 정답 {regressed.total()}개")
         lines.extend(measure_stages(measure, reference_measure, initial_measure, final_measure))
+        lines.append("[내보낸 MIDI 검사]")
+        same_midi = midi_modes[False] == midi_modes[True]
+        for enabled, label in ((False, "음높이 보정 끄기"), (True, "음높이 보정 켜기")):
+            midi_expected, midi_actual, issues = midi_modes[enabled]
+            lines.append(_comparison(label, midi_expected, midi_actual))
+            if enabled or not same_midi:
+                lines.extend(f"  {line}" for line in differences(midi_expected, midi_actual))
+                lines.extend(f"  {issue}" for issue in issues)
 
     lines.extend((
         "",

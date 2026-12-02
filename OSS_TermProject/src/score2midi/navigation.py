@@ -6,7 +6,9 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal
 
-from music21 import expressions, harmony, repeat, stream
+from music21 import bar, expressions, harmony, repeat, spanner, stream
+
+from score2midi.articulation import separate_repeated_notes
 
 CommandKind = Literal[
     "ds",
@@ -346,4 +348,11 @@ def prepare_playback_score(
         warnings.append(
             f"코드 이름 {len(chord_symbols)}개를 MIDI 연주에서 제외했습니다."
         )
+    if any(
+        isinstance(measure.leftBarline, bar.Repeat)
+        or isinstance(measure.rightBarline, bar.Repeat)
+        for measure in playback.recurse().getElementsByClass(stream.Measure)
+    ) or playback.recurse().getElementsByClass(spanner.RepeatBracket):
+        playback = playback.expandRepeats()
+    warnings.extend(separate_repeated_notes(playback))
     return playback, warnings

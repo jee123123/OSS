@@ -2,9 +2,10 @@ from collections import Counter
 from copy import deepcopy
 from fractions import Fraction
 
-from music21 import chord, harmony, note, stream
+from music21 import chord, harmony, meter, note, stream
 
-from score2midi.recognition_check import Event, differences, measure_stages, score_events
+from score2midi.articulation import separate_repeated_notes
+from score2midi.recognition_check import Event, differences, measure_stages, midi_comparison, score_events
 
 
 def test_recognition_comparison_keeps_repeated_notes_and_reports_changes():
@@ -66,3 +67,45 @@ def test_measure_stages_shows_eighth_rest_and_separate_note_lengths():
     assert "  0 | 쉼표 (1/2박) | 쉼표 (1/2박) | 쉼표 (1/2박)" in lines
     assert "  1/2 | E5 (1/4박) | E5 (1/2박) | E5 (1/4박)" in lines
     assert not any("G5" in line for line in lines)
+
+
+def test_exported_midi_reports_a_merged_repeat_a_missing_tail_and_a_late_left_hand(tmp_path):
+    score = stream.Score()
+    for first_bar, next_pitch in [
+        ([note.Rest(quarterLength=0.5), note.Note("E5", quarterLength=0.25),
+          note.Note("E5", quarterLength=0.25), note.Note("D5", quarterLength=2.5),
+          note.Note("G5", quarterLength=0.5)], "A5"),
+        ([note.Note("C3", quarterLength=4)], "E3"),
+    ]:
+        part = stream.Part()
+        first = stream.Measure(number=1)
+        first.insert(0, meter.TimeSignature("4/4"))
+        first.append(first_bar)
+        part.insert(0, first)
+        second = stream.Measure(number=2)
+        second.append(note.Note(next_pitch, quarterLength=4))
+        part.insert(4, second)
+        score.insert(0, part)
+
+    separate_repeated_notes(score)
+    expected = score_events(score)
+    path = tmp_path / "performance.mid"
+    score.write("midi", fp=path)
+    reference, actual, issues = midi_comparison(score, expected, path)
+    assert actual == reference
+    assert issues == []
+    assert Event(1, 1, Fraction(1, 2), Fraction(2362, 10080), 76) in actual
+
+    broken = deepcopy(score)
+    right = broken.parts[0].measure(1)
+    first, second, _, last = list(right.notes)
+    first.offset = 0
+    first.quarterLength = 1
+    right.remove(second)
+    right.remove(last)
+    broken.parts[1].measure(2).notes[0].offset = Fraction(1, 4)
+    broken.write("midi", fp=path)
+    reference, actual, _ = midi_comparison(score, expected, path)
+    assert Event(1, 1, Fraction(3, 4), Fraction(1, 4), 76) in reference - actual
+    assert Event(1, 1, Fraction(7, 2), Fraction(1, 2), 79) in reference - actual
+    assert Event(2, 2, Fraction(1, 4), Fraction(4), 52) in actual - reference

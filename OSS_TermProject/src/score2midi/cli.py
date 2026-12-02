@@ -12,9 +12,9 @@ from pathlib import Path
 from music21 import converter, instrument, stream, tempo
 from PIL import Image, ImageChops
 
-from score2midi.articulation import separate_repeated_notes
 from score2midi.beam_prefix import recover_leading_rest_beams
 from score2midi.beam_recovery import recover_unplaced_beamed_notes
+from score2midi.meter_recovery import recover_compound_meter
 from score2midi.navigation import NavigationPlan, prepare_playback_score
 from score2midi.navigation_vision import detect_navigation_plan
 from score2midi.preprocess import (
@@ -364,6 +364,21 @@ def convert_pages(
                 f"빔 음표 보조 복구를 건너뛰었습니다: {error}"
             )
 
+        def recognize_crop(crop: Image.Image) -> stream.Score:
+            with tempfile.TemporaryDirectory(prefix="measure-", dir=temp_dir) as folder:
+                work = Path(folder)
+                image = work / "measure.tiff"
+                crop.save(image, compression="tiff_lzw", dpi=(300, 300))
+                result, _ = _run_audiveris(image, work / "result", audiveris_command)
+                return converter.parse(str(result))
+
+        try:
+            conversion_warnings.extend(
+                recover_compound_meter(score, input_document, primary_musicxml, recognize_crop)
+            )
+        except (OSError, RuntimeError, ValueError, IndexError, StopIteration) as error:
+            conversion_warnings.append(f"박자표 보조 인식을 건너뛰었습니다. {error}")
+
         part_mapping, part_warnings = consolidate_split_piano_parts(score)
         conversion_warnings.extend(part_warnings)
 
@@ -386,7 +401,6 @@ def convert_pages(
 
         conversion_warnings.extend(correct_rhythm(score))
         conversion_warnings.extend(stabilize_note_timing(score))
-        conversion_warnings.extend(separate_repeated_notes(score))
         _set_tempo(score, bpm)
         _force_piano(score)
         musicxml_output = output.with_suffix(".musicxml")
