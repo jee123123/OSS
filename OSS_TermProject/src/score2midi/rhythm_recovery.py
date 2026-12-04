@@ -81,6 +81,9 @@ def _preserve_matching_pitches(
 def recover_missing_short_notes(
     primary_score: stream.Score,
     alternative_score: stream.Score,
+    *,
+    append_trailing: bool = True,
+    verified_rest_measures: set[int] | None = None,
 ) -> list[str]:
     warnings: list[str] = []
 
@@ -104,6 +107,13 @@ def recover_missing_short_notes(
                 _measure_key(primary_measure)
             )
             if alternative_measure is None:
+                continue
+            verified_rest = primary_measure.number in (verified_rest_measures or ())
+            if not append_trailing and (
+                alternative_measure.barDuration.quarterLength != primary_measure.barDuration.quarterLength
+                or alternative_measure.paddingLeft != primary_measure.paddingLeft
+                or (not verified_rest and alternative_measure.paddingRight != primary_measure.paddingRight)
+            ):
                 continue
 
             primary_count = _note_event_count(primary_measure)
@@ -130,6 +140,7 @@ def recover_missing_short_notes(
                 )
                 or (
                     recovered_count < MIN_SHORT_NOTE_GAIN
+                    and not (verified_rest and alternative_count > primary_count)
                     and not (
                         recovered_rests > 0
                         and alternative_error < primary_error
@@ -143,6 +154,7 @@ def recover_missing_short_notes(
 
             if (
                 alternative_count == primary_count
+                and not verified_rest
                 and alternative_error >= primary_error
             ):
                 continue
@@ -159,12 +171,16 @@ def recover_missing_short_notes(
                 recovered_items.append(f"짧은 음표 {recovered_count}개")
             if recovered_rests > 0:
                 recovered_items.append(f"쉼표 {recovered_rests}개")
+            if not recovered_items:
+                recovered_items.append(f"음표 {alternative_count - primary_count}개")
             warnings.append(
                 f"{primary_measure.number}마디 파트 {part_number}: "
                 f"보조 인식 결과에서 {'와 '.join(recovered_items)}를 "
                 "복구했습니다."
             )
 
+        if not append_trailing:
+            continue
         primary_keys = {_measure_key(measure) for measure in primary_measures}
         last_primary_key = (
             _measure_key(primary_measures[-1])

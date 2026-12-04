@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal
 
-from music21 import bar, expressions, harmony, repeat, spanner, stream
+from music21 import bar, expressions, harmony, note, repeat, spanner, stream
 
-from score2midi.articulation import separate_repeated_notes
+from score2midi.articulation import (
+    omit_overlapping_graces,
+    realize_short_graces,
+    separate_repeated_notes,
+    set_score_tempo,
+)
+from score2midi.playback_ties import realize_verified_ties
 
 CommandKind = Literal[
     "ds",
@@ -193,11 +200,12 @@ def _coda_route(
     if command.kind.startswith("dss"):
         jumps = plan.double_coda_jumps
         targets = plan.double_coda_targets
-        if jumps and targets:
+        if jumps or targets:
             jump = _last_before(jumps, command.measure_index)
             target = _first_after(targets, command.measure_index)
             if jump is not None and target is not None:
                 return jump, target
+            return None
 
     jump = _last_before(
         plan.coda_jumps or plan.coda_marks,
@@ -214,10 +222,12 @@ def _coda_route(
 
 def resolve_playback_order(
     plan: NavigationPlan,
+    ordinary_order: list[int] | None = None,
 ) -> tuple[list[int], list[str]]:
     linear = list(range(plan.measure_count))
+    initial = ordinary_order or linear
     if plan.measure_count == 0 or not plan.commands:
-        return linear, []
+        return initial, []
 
     commands = {
         command.measure_index: command
@@ -227,14 +237,25 @@ def resolve_playback_order(
     used_commands: set[int] = set()
     warnings: list[str] = []
     order: list[int] = []
-    position = 0
+    position = initial[0]
+    initial_index = 0
+    first_pass = True
+    remaining = Counter(initial)
     pending_coda: tuple[int, int] | None = None
     stop_at_fine = False
-    visited: set[tuple[int, tuple[int, ...], tuple[int, int] | None, bool]] = set()
+    visited: set[tuple[int, int, tuple[int, ...], tuple[int, int] | None, bool]] = set()
+
+    def advance(current: int) -> int:
+        nonlocal initial_index
+        if not first_pass:
+            return current + 1
+        initial_index += 1
+        return initial[initial_index] if initial_index < len(initial) else plan.measure_count
 
     while 0 <= position < plan.measure_count:
         state = (
             position,
+            initial_index if first_pass else -1,
             tuple(sorted(used_commands)),
             pending_coda,
             stop_at_fine,
@@ -244,6 +265,8 @@ def resolve_playback_order(
             break
         visited.add(state)
         order.append(position)
+        if first_pass:
+            remaining[position] -= 1
 
         if stop_at_fine and position in plan.fines:
             break
@@ -253,8 +276,8 @@ def resolve_playback_order(
             continue
 
         command = commands.get(position)
-        if command is None or position in used_commands:
-            position += 1
+        if command is None or position in used_commands or (first_pass and remaining[position]):
+            position = advance(position)
             continue
 
         used_commands.add(position)
@@ -264,7 +287,7 @@ def resolve_playback_order(
                 f"{position + 1}번째 마디의 {command.kind} 명령에 필요한 "
                 "세뇨를 찾지 못해 원래 순서로 연주합니다."
             )
-            position += 1
+            position = advance(position)
             continue
 
         if command.kind.endswith("_al_coda"):
@@ -274,11 +297,12 @@ def resolve_playback_order(
                     f"{position + 1}번째 마디의 코다 이동 위치를 찾지 "
                     "못해 원래 순서로 연주합니다."
                 )
-                position += 1
+                position = advance(position)
                 continue
         elif command.kind.startswith(("ds", "dss")):
             pending_coda = _coda_route(plan, command)
         stop_at_fine = command.kind.endswith("_al_fine")
+        first_pass = False
         position = target
 
     return order, warnings
@@ -287,8 +311,14 @@ def resolve_playback_order(
 def expand_score(
     score: stream.Score,
     order: list[int],
+    *,
+    strip_ordinary_repeats: bool = False,
 ) -> stream.Score:
     expanded = deepcopy(score)
+    if strip_ordinary_repeats:
+        for ending in list(expanded.recurse().getElementsByClass(spanner.RepeatBracket)):
+            if ending.activeSite is not None:
+                ending.activeSite.remove(ending)
     for part in expanded.parts:
         measures = list(part.getElementsByClass(stream.Measure))
         if any(not 0 <= index < len(measures) for index in order):
@@ -298,6 +328,11 @@ def expand_score(
         for number, index in enumerate(order, 1):
             copied = deepcopy(measures[index])
             copied.number = number
+            if strip_ordinary_repeats:
+                if isinstance(copied.leftBarline, bar.Repeat):
+                    copied.leftBarline = bar.Barline("double")
+                if isinstance(copied.rightBarline, bar.Repeat):
+                    copied.rightBarline = bar.Barline("double")
             for marker in list(
                 copied.recurse().getElementsByClass(repeat.RepeatExpression)
             ):
@@ -307,35 +342,65 @@ def expand_score(
     return expanded
 
 
+def _has_ordinary_repeats(score) -> bool:
+    return any(
+        isinstance(measure.leftBarline, bar.Repeat) or isinstance(measure.rightBarline, bar.Repeat)
+        for measure in score.recurse().getElementsByClass(stream.Measure)
+    ) or bool(score.recurse().getElementsByClass(spanner.RepeatBracket))
+
+
 def expand_navigation(
     score: stream.Score,
     plan: NavigationPlan | None = None,
 ) -> tuple[stream.Score, list[str]]:
+    plans = [extract_navigation(part) for part in score.parts]
+    native = max(
+        plans,
+        key=lambda item: (len(item.commands), len(item.coda_marks)),
+        default=NavigationPlan(0),
+    )
     if plan is None:
-        plans = [extract_navigation(part) for part in score.parts]
-        plan = max(
-            plans,
-            key=lambda item: (len(item.commands), len(item.coda_marks)),
-            default=NavigationPlan(0),
-        )
-    order, warnings = resolve_playback_order(plan)
+        plan = native
+    elif native.commands:
+        _, native_warnings = resolve_playback_order(native)
+        _, visual_warnings = resolve_playback_order(plan)
+        native_directive = any(command.kind.endswith(("_al_coda", "_al_fine")) for command in native.commands)
+        if not native_warnings and (native_directive or visual_warnings or not plan.commands):
+            plan = native
+    ordinary = None
+    combined_repeats = bool(plan.commands and score.parts and _has_ordinary_repeats(score))
+    ordinary_warning = None
+    if combined_repeats:
+        source = deepcopy(score.parts[0])
+        for marker in list(source.recurse().getElementsByClass(repeat.RepeatExpression)):
+            if marker.activeSite is not None:
+                marker.activeSite.remove(marker)
+        try:
+            ordinary = repeat.Expander(source).measureMap()
+        except repeat.ExpanderException:
+            ordinary_warning = "도돌이표와 안단을 해석할 수 없어 해당 반복을 건너뛰었습니다."
+    order, warnings = resolve_playback_order(plan, ordinary)
+    if ordinary_warning:
+        warnings.append(ordinary_warning)
     has_navigation_marks = bool(
         list(score.recurse().getElementsByClass(repeat.RepeatExpression))
     )
     if order == list(range(plan.measure_count)):
-        if has_navigation_marks:
-            return expand_score(score, order), warnings
+        if has_navigation_marks or combined_repeats:
+            return expand_score(score, order, strip_ordinary_repeats=combined_repeats), warnings
         return deepcopy(score), warnings
     warnings.append(
         f"연주 순서 기호를 적용해 {plan.measure_count}마디를 "
         f"{len(order)}마디의 재생 순서로 전개했습니다."
     )
-    return expand_score(score, order), warnings
+    return expand_score(score, order, strip_ordinary_repeats=combined_repeats), warnings
 
 
 def prepare_playback_score(
     score: stream.Score,
     navigation_plan: NavigationPlan | None = None,
+    *,
+    bpm: int | None = None,
 ) -> tuple[stream.Score, list[str]]:
     playback, warnings = expand_navigation(score, navigation_plan)
     chord_symbols = list(
@@ -348,11 +413,33 @@ def prepare_playback_score(
         warnings.append(
             f"코드 이름 {len(chord_symbols)}개를 MIDI 연주에서 제외했습니다."
         )
-    if any(
-        isinstance(measure.leftBarline, bar.Repeat)
-        or isinstance(measure.rightBarline, bar.Repeat)
-        for measure in playback.recurse().getElementsByClass(stream.Measure)
-    ) or playback.recurse().getElementsByClass(spanner.RepeatBracket):
+    if _has_ordinary_repeats(playback):
         playback = playback.expandRepeats()
+    if bpm is not None:
+        set_score_tempo(playback, bpm)
+    playback_bpm = bpm if bpm is not None else 120
+    played = skipped = 0
+    lead_in = 0
+    for part in playback.parts:
+        before_beat = []
+        for measure in part.getElementsByClass(stream.Measure):
+            played_here, skipped_here, graces = realize_short_graces(measure, playback_bpm)
+            played += played_here
+            skipped += skipped_here
+            before_beat.extend(graces)
+        omitted, part_lead_in = omit_overlapping_graces(part, before_beat)
+        played -= omitted
+        skipped += omitted
+        lead_in = max(lead_in, part_lead_in)
+    if played:
+        warnings.append(f"앞꾸밈음 {played}개를 MIDI 재생에 반영했습니다.")
+    if skipped:
+        warnings.append(f"꾸밈음 {skipped}개의 재생 시점을 정할 수 없어 MusicXML에 표기를 남겼습니다.")
     warnings.extend(separate_repeated_notes(playback))
+    unpaired = sum(realize_verified_ties(part) for part in playback.parts)
+    if unpaired:
+        warnings.append(f"짝이 맞지 않는 붙임줄 {unpaired}개를 MIDI에서 이어 붙이지 않았습니다.")
+    if lead_in:
+        for part in playback.parts:
+            part.shiftElements(lead_in, classFilterList=[stream.Measure, note.GeneralNote])
     return playback, warnings

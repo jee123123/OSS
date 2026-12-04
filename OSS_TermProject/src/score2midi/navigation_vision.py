@@ -18,7 +18,7 @@ from score2midi.beam_image import (
     detect_staff_lines,
 )
 from score2midi.beam_layout import _measure_regions, _musicxml_root
-from score2midi.navigation import NavigationCommand, NavigationPlan
+from score2midi.navigation import CommandKind, NavigationCommand, NavigationPlan, _navigation_text_kind
 
 
 @dataclass(frozen=True)
@@ -99,6 +99,35 @@ def _nearest_row(rows: list[_PageRow], y: float) -> _PageRow | None:
     )
 
 
+def _compact_codas(ink, row, spacing):
+    top = max(0, round(row.treble[0] - 7 * spacing))
+    bottom = round(row.treble[0] - 0.15 * spacing)
+    if bottom <= top:
+        return []
+    band = ink[top:bottom]
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(band)
+    result = []
+    for label, (x, y, width, height, area) in enumerate(stats[1:], 1):
+        if not (1.25 * spacing <= width <= 2.65 * spacing and 1.6 * spacing <= height <= 3.1 * spacing
+                and 0.18 <= area / (width * height) <= 0.40):
+            continue
+        center_x = x + width / 2
+        if not any(left <= center_x <= right for left, right in row.runs):
+            continue
+        glyph = labels[y:y + height, x:x + width] == label
+        vertical = np.count_nonzero(glyph, axis=0)
+        horizontal = np.count_nonzero(glyph, axis=1)
+        if (max(vertical[width // 3:2 * width // 3], default=0) < height * 0.73
+                or max(horizontal[height // 3:2 * height // 3], default=0) < width * 0.67):
+            continue
+        _, _, holes, _ = cv2.connectedComponentsWithStats((~np.pad(glyph, 1)).astype(np.uint8))
+        enclosed = sum(0.022 * width * height <= hole[4] <= 0.2 * width * height
+                       for hole in holes[2:])
+        if enclosed >= 3:
+            result.append(_VisualMark("coda", row.page, row.index, center_x, top + y + height / 2))
+    return result
+
+
 def _detect_symbols(
     page_number: int,
     image: Image.Image,
@@ -113,6 +142,7 @@ def _detect_symbols(
 
     for row in rows:
         spacing = float(median(np.diff(row.treble)))
+        candidates.extend(_compact_codas(ink, row, spacing))
         for x, y, width, height, area in stats[1:]:
             center_y = y + height / 2
             if not (
@@ -193,22 +223,39 @@ def _detect_symbols(
             )
         )
 
-    return combined + [
-        mark for mark in candidates if mark.kind != "segno"
-    ]
+    codas = sorted((mark for mark in candidates if mark.kind == "coda"), key=lambda mark: (mark.row, mark.x))
+    index = 0
+    while index < len(codas):
+        mark = codas[index]
+        spacing = float(median(np.diff(rows[mark.row].treble)))
+        following = codas[index + 1] if index + 1 < len(codas) else None
+        if (following is not None and following.row == mark.row and abs(following.y - mark.y) <= 0.6 * spacing
+                and 1.5 * spacing <= following.x - mark.x <= 3.6 * spacing):
+            combined.append(_VisualMark("double_coda", mark.page, mark.row,
+                                        (mark.x + following.x) / 2, (mark.y + following.y) / 2))
+            index += 2
+        else:
+            combined.append(mark)
+            index += 1
+    return combined + [mark for mark in candidates if mark.kind == "double_coda"]
 
 
 def _tessdata_path() -> Path | None:
+    from score2midi.runtime_paths import bundled_tessdata
+
     candidates = [
         Path(value)
         for value in (os.environ.get("TESSDATA_PREFIX"),)
         if value
     ]
+    bundled = bundled_tessdata()
+    if bundled is not None:
+        candidates.append(bundled)
     candidates.append(
         Path.home()
         / "AppData/Roaming/AudiverisLtd/audiveris/config/tessdata"
     )
-    return next((path for path in candidates if path.is_dir()), None)
+    return next((path for path in candidates if (path / "eng.traineddata").is_file()), None)
 
 
 def _detect_text_marks(
@@ -237,11 +284,21 @@ def _detect_text_marks(
         if iterator is None:
             return marks, None
         iterator.Begin()
+        line_handled = False
         while True:
-            text = iterator.GetUTF8Text(RIL.WORD) or ""
-            key = re.sub(r"[^A-Z]", "", text.upper())
-            kind = {"DS": "ds", "DSS": "dss", "FINE": "fine"}.get(key)
-            box = iterator.BoundingBox(RIL.WORD)
+            kind, box = None, None
+            if iterator.IsAtBeginningOf(RIL.TEXTLINE):
+                text = iterator.GetUTF8Text(RIL.TEXTLINE) or ""
+                kind = _navigation_text_kind(text)
+                box = iterator.BoundingBox(RIL.TEXTLINE)
+                if kind not in _VISUAL_COMMANDS and kind != "fine":
+                    kind = None
+                line_handled = kind is not None and box is not None
+            if not line_handled:
+                text = iterator.GetUTF8Text(RIL.WORD) or ""
+                fallback = _navigation_text_kind(text)
+                kind = fallback if fallback in {"ds", "dss", "dc", "fine"} else None
+                box = iterator.BoundingBox(RIL.WORD)
             if kind and box is not None:
                 left, top, right, bottom = box
                 row = _nearest_row(rows, (top + bottom) / 2)
@@ -258,6 +315,12 @@ def _detect_text_marks(
             if not iterator.Next(RIL.WORD):
                 break
     return marks, None
+
+
+_VISUAL_COMMANDS: set[CommandKind] = {
+    "ds", "ds_al_coda", "ds_al_fine", "dss", "dss_al_coda", "dss_al_fine",
+    "dc", "dc_al_coda", "dc_al_fine",
+}
 
 
 def _system_rows(musicxml: Path) -> dict[tuple[int, int], int]:
@@ -392,7 +455,8 @@ def _map_mark_to_measure(
     ):
         position += 1
         near_start = True
-    return group[position].global_number - 1, near_start
+    selected = group[position]
+    return list(regions).index((selected.page, selected.local_number)), near_start
 
 
 def detect_navigation_plan(
@@ -436,15 +500,15 @@ def detect_navigation_plan(
         commands = tuple(
             NavigationCommand(measure, mark.kind)
             for mark, measure, _ in sorted(
-                (item for item in mapped if item[0].kind in {"ds", "dss"}),
+                (item for item in mapped if item[0].kind in _VISUAL_COMMANDS),
                 key=lambda item: item[1],
             )
         )
         fines = tuple(sorted({measure for mark, measure, _ in mapped if mark.kind == "fine"}))
 
-        def coda_route(kind: str, command_kind: str):
+        def coda_route(kind: str, command_kinds: set[str]):
             command = next(
-                (item for item in commands if item.kind == command_kind),
+                (item for item in commands if item.kind in command_kinds),
                 None,
             )
             if command is None:
@@ -464,10 +528,10 @@ def detect_navigation_plan(
                 (after[0],) if after else (),
             )
 
-        coda_jumps, coda_targets = coda_route("coda", "ds")
+        coda_jumps, coda_targets = coda_route("coda", {"ds", "ds_al_coda", "dc_al_coda"})
         double_coda_jumps, double_coda_targets = coda_route(
             "double_coda",
-            "dss",
+            {"dss", "dss_al_coda"},
         )
         measure_count = len(
             list(score.parts[0].getElementsByClass(stream.Measure))

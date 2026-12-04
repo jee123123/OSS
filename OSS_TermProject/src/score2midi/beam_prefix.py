@@ -1,4 +1,4 @@
-"""Recover a misread single line beginning with an eighth rest and a double beam."""
+"""Recover misread beamed rhythms using printed noteheads and stems."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -30,9 +30,13 @@ class _StemNote:
     direction: int
 
 
-def _filled_head(ink, staff, spacing, stem) -> _StemNote | None:
+_NORMAL_STEM_LIMIT = 4.8
+_EXTENDED_STEM_LIMIT = 5.6
+
+
+def _filled_head(ink, staff, spacing, stem, *, upper_limit=_NORMAL_STEM_LIMIT) -> _StemNote | None:
     x, y, width, height, _ = stem
-    if not 2.4 * spacing <= height <= 4.8 * spacing or width > 0.30 * spacing:
+    if not 2.4 * spacing <= height <= upper_limit * spacing or width > 0.30 * spacing:
         return None
 
     stem_x = x + (width - 1) / 2
@@ -128,7 +132,7 @@ def _has_ink_at_tip(ink, candidate: _StemNote, spacing: float) -> bool:
     return any(np.mean(side > 0) > 0.055 for side in sides)
 
 
-def _repair_measure(measure, original, bar_length, page_ink, staff, left, right, scale):
+def _repair_measure(measure, original, bar_length, page_ink, staff, left, right, scale, *, leading_rest=True):
     spacing = float(median(np.diff(staff)))
     origin = round(left)
     top = max(0, round(staff[0] - 3 * spacing))
@@ -141,24 +145,28 @@ def _repair_measure(measure, original, bar_length, page_ink, staff, left, right,
     clean = _remove_staff_lines(ink, staff_in_crop, spacing)
     stems = _stem_components(ink, spacing)
     first_anchor = min(float(event.style.absoluteX) for event in original) * scale
-    candidates = sorted(
-        (
-            candidate for stem in stems
-            if (candidate := _filled_head(clean, staff_in_crop, spacing, stem)) is not None
-            and candidate.x >= first_anchor - 1.2 * spacing
-        ),
-        key=lambda item: item.x,
-    )
+    stem_limit = _NORMAL_STEM_LIMIT if leading_rest else _EXTENDED_STEM_LIMIT
+    found = []
+    for stem in stems:
+        head = _filled_head(clean, staff_in_crop, spacing, stem, upper_limit=stem_limit)
+        if head is not None and head.x >= first_anchor - 1.2 * spacing:
+            found.append((head, stem[3]))
+    found.sort(key=lambda item: item[0].x)
+    candidates = [head for head, _ in found]
     if len(candidates) < max(3, len(original)) or any(
         following.x - current.x < 0.72 * spacing
         for current, following in zip(candidates, candidates[1:])
     ):
         return False
-    if not _has_leading_rest(clean, staff_in_crop, spacing, candidates[0].x):
+    if _has_leading_rest(clean, staff_in_crop, spacing, candidates[0].x) != leading_rest:
         return False
 
     links = [0, *(_connected_beams(clean, a, b, spacing) for a, b in zip(candidates, candidates[1:])), 0]
-    if links[1] != 2 or max(links) > 2:
+    if max(links) > 2 or (leading_rest and links[1] != 2):
+        return False
+    if not leading_rest and (links[1] == 0 or not any(
+        event.getOffsetInHierarchy(measure) == 0 for event in original
+    )):
         return False
 
     read_pitch = recovered_pitch_reader(measure, staff, left, scale)
@@ -182,6 +190,8 @@ def _repair_measure(measure, original, bar_length, page_ink, staff, left, right,
     durations = []
     for index, candidate in enumerate(candidates):
         level = max(links[index:index + 2])
+        if found[index][1] > _NORMAL_STEM_LIMIT * spacing and (index not in matches or not level):
+            return False
         if level:
             duration = Fraction(1, 2 ** level)
         elif not _has_ink_at_tip(clean, candidate, spacing):
@@ -191,7 +201,7 @@ def _repair_measure(measure, original, bar_length, page_ink, staff, left, right,
         else:
             return False
         durations.append(duration)
-    leading = Fraction(1, 2)
+    leading = Fraction(1, 2) if leading_rest else Fraction(0)
     if sum(durations, leading) != bar_length:
         return False
 
@@ -199,7 +209,8 @@ def _repair_measure(measure, original, bar_length, page_ink, staff, left, right,
         measure.remove(voice)
     for event in list(measure.notesAndRests):
         measure.remove(event)
-    measure.insert(0, note.Rest(quarterLength=leading))
+    if leading:
+        measure.insert(0, note.Rest(quarterLength=leading))
     offset = leading
     for index, (candidate, duration, detected) in enumerate(zip(candidates, durations, detected_pitches)):
         event = matches.get(index)
@@ -278,9 +289,116 @@ def recover_leading_rest_beams(
                 left = staff_left + (region.x - min(item.x for item in system)) * scale
                 right = left + region.width * scale
                 if _repair_measure(measure, original, bar_length, ink, staff, left, right, scale):
-                    recovered.add((page_number, region.local_number, part_number))
-                    warnings.append(
-                        f"{region.global_number}마디 파트 {part_number}: "
-                        "원본의 첫 8분쉼표와 빔에 맞춰 음표 길이와 시작 위치를 복구했습니다."
-                    )
+                    evidence = "첫 8분쉼표와 빔"
+                elif (part_count == 2 and (page_number, region.local_number, 3 - part_number) in recovered
+                      and _repair_measure(measure, original, bar_length, ink, staff, left, right, scale, leading_rest=False)):
+                    evidence = "반주 오선의 빔"
+                else:
+                    continue
+                recovered.add((page_number, region.local_number, part_number))
+                warnings.append(f"{region.global_number}마디 파트 {part_number}: 원본의 {evidence}을 대조해 음표 길이와 시작 위치를 복구했습니다.")
     return warnings, recovered
+
+
+def verify_missing_eighth_rests(score, page_document, musicxml):
+    """Validate a missed interior rest against a complete opposite-hand rhythm."""
+    if len(score.parts) != 2:
+        return set()
+    _, regions = _measure_regions(musicxml)
+    rows = _system_rows(musicxml)
+    systems, pending = defaultdict(list), defaultdict(list)
+    eighth = Fraction(1, 2)
+    for region in regions.values():
+        systems[region.page, region.system].append(region)
+        measures = [part.measure(region.global_number) for part in score.parts]
+        if any(measure is None or measure.paddingLeft or measure.paddingRight not in (0, eighth) for measure in measures):
+            continue
+        bar_length = Fraction(measures[0].barDuration.quarterLength)
+        if bar_length != measures[1].barDuration.quarterLength or any(
+            measure.highestTime != bar_length - eighth for measure in measures
+        ):
+            continue
+        notes = [list(measure.recurse().notesAndRests) for measure in measures]
+        if any(not events or any(not isinstance(event, note.Note) or event.tie or event.duration.tuplets
+                                 or event.duration.isGrace or event.style.absoluteX is None
+                                 for event in events) for events in notes):
+            continue
+        totals = [sum(Fraction(event.quarterLength) for event in events) for events in notes]
+        if set(totals) != {bar_length, bar_length - eighth}:
+            continue
+        short = totals.index(bar_length - eighth)
+        if not measures[short].voices and _has_complete_timeline(measures[short], bar_length - eighth):
+            notes[1 - short].sort(key=lambda event: event.style.absoluteX)
+            pending[region.page].append((region, short, measures, notes))
+    if not pending:
+        return set()
+
+    verified = set()
+    with Image.open(page_document) as document:
+        for page, image in enumerate(ImageSequence.Iterator(document), 1):
+            if not pending[page]:
+                continue
+            page_systems = [system for number, system in systems if page == number]
+            if [rows.get((page, system), system) for system in page_systems] != list(range(len(page_systems))):
+                continue
+            staves = match_page_staves(image, 2 * len(page_systems))
+            if not staves:
+                continue
+            ink = _ink_mask(_gray_array(image))
+            for region, short, measures, notes in pending[page]:
+                staff = staves[2 * region.system + short]
+                spacing = median(np.diff(staff))
+                left, right = _staff_bounds(image, staff)
+                system = systems[page, region.system]
+                width = sum(item.width for item in system)
+                if width <= 0 or right <= left:
+                    continue
+                scale = (right - left) / width
+                start = left + (region.x - system[0].x) * scale
+                clean = _remove_staff_lines(ink, staff, spacing)
+                locations = []
+                for before, event in zip(notes[short], notes[short][1:]):
+                    if event.offset % 1 != 0 or (event.style.absoluteX - before.style.absoluteX) * scale < 4.4 * spacing:
+                        continue
+                    x = start + event.style.absoluteX * scale + spacing / 2
+                    if _has_leading_rest(clean, staff, spacing, x):
+                        locations.append(event)
+                if len(locations) != 1:
+                    continue
+                following = locations[0]
+                onset = following.offset
+                measure = measures[short]
+                aligned = {
+                    Fraction(event.offset) + (eighth if event.offset >= onset else 0): event.style.absoluteX
+                    for event in notes[short]
+                }
+                opposite = measures[1 - short]
+                cursor = Fraction(0)
+                proven = 0
+                accompaniment = notes[1 - short]
+                if any((b.style.absoluteX - a.style.absoluteX) * scale < spacing
+                       for a, b in zip(accompaniment, accompaniment[1:])):
+                    continue
+                for event in accompaniment:
+                    if cursor in aligned and abs(aligned[cursor] - event.style.absoluteX) * scale <= 0.7 * spacing:
+                        proven += 1
+                    cursor += Fraction(event.quarterLength)
+                if proven < 3:
+                    continue
+                for event in notes[short]:
+                    if event.offset >= onset:
+                        measure.setElementOffset(event, Fraction(event.offset) + eighth)
+                rest = note.Rest(quarterLength=eighth)
+                measure.insert(onset, rest)
+                measure.paddingRight = 0
+                opposite.paddingRight = 0
+                cursor = Fraction(0)
+                for event in accompaniment:
+                    event.activeSite.remove(event)
+                    opposite.insert(cursor, event)
+                    cursor += Fraction(event.quarterLength)
+                for voice in list(opposite.voices):
+                    if not voice:
+                        opposite.remove(voice)
+                verified.add(region.global_number)
+    return verified

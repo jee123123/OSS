@@ -10,8 +10,10 @@ import wave
 import numpy as np
 from music21 import chord, converter, harmony, note, stream
 
+from score2midi.articulation import omit_overlapping_graces, realize_short_graces
 from score2midi.measure_retry import RetryCandidate, _part_measure
 from score2midi.piano_samples import load_piano_samples
+from score2midi.playback_ties import realize_verified_ties, voice_label
 
 SAMPLE_RATE = 22050
 RELEASE_SECONDS = 0.06
@@ -72,23 +74,37 @@ def render_measure_preview(
         )
 
     events = []
+    lead_in = 0
     for i, part in enumerate(parts):
         excerpt = stream.Stream()
+        excerpt_graces = []
+        voices = {}
         for start, reference in zip(starts, measures):
             measure = part.measure(reference.measureNumberWithSuffix())
             if retry is not None and reference is selected:
                 measure = _part_measure(candidate_parts[i], None, retry.local_number)
             if measure is None:
                 continue
+            grace_ids = set()
+            if any(event.duration.isGrace for event in measure.recurse().notes):
+                measure = deepcopy(measure)
+                _, _, graces = realize_short_graces(measure, bpm)
+                grace_ids = {id(grace) for grace in graces}
             for event in measure.recurse().notes:
                 if isinstance(event, (note.Note, chord.Chord)) and not isinstance(
                     event, harmony.Harmony
                 ) and event.quarterLength > 0:
+                    clip_event = deepcopy(event)
                     excerpt.insert(
                         start + float(event.getOffsetInHierarchy(measure)),
-                        deepcopy(event),
+                        clip_event,
                     )
-        excerpt.stripTies(inPlace=True)
+                    voices[id(clip_event)] = voice_label(event)
+                    if id(event) in grace_ids:
+                        excerpt_graces.append(clip_event)
+        _, part_lead_in = omit_overlapping_graces(excerpt, excerpt_graces)
+        lead_in = max(lead_in, part_lead_in)
+        realize_verified_ties(excerpt, voices)
         for event in excerpt.notes:
             pitches = (event.pitch,) if isinstance(event, note.Note) else event.pitches
             events.extend(
@@ -99,7 +115,7 @@ def render_measure_preview(
     seconds_per_beat = 60 / bpm
     # Keep overlong events audible so the preview exposes bar-line collisions.
     beats = max(beats, max((start + length for start, length, _ in events), default=0))
-    duration = beats * seconds_per_beat + RELEASE_SECONDS
+    duration = (lead_in + beats) * seconds_per_beat + RELEASE_SECONDS
     if not 0 < duration <= 120:
         raise ValueError("미리듣기 구간이 너무 깁니다.")
 
@@ -107,7 +123,7 @@ def render_measure_preview(
     release = round(RELEASE_SECONDS * SAMPLE_RATE)
     piano = load_piano_samples() if events else {}
     for start, length, pitch in events:
-        offset = round(start * seconds_per_beat * SAMPLE_RATE)
+        offset = round((lead_in + start) * seconds_per_beat * SAMPLE_RATE)
         held = max(1, round(length * seconds_per_beat * SAMPLE_RATE))
         size = min(held + release, len(samples) - offset)
         if offset < 0 or size <= 0:

@@ -1,7 +1,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from music21 import harmony, note, repeat, stream
+from music21 import bar, harmony, note, repeat, spanner, stream
 
 from score2midi.navigation import (
     NavigationCommand,
@@ -91,6 +91,20 @@ def test_missing_segno_keeps_linear_order() -> None:
     assert len(warnings) == 1
 
 
+def test_partial_double_coda_does_not_jump_to_a_different_single_coda() -> None:
+    plan = NavigationPlan(
+        measure_count=10,
+        double_segnos=(1,),
+        coda_jumps=(2,),
+        coda_targets=(7,),
+        double_coda_jumps=(3,),
+        commands=(NavigationCommand(5, "dss_al_coda"),),
+    )
+    order, warnings = resolve_playback_order(plan)
+    assert order == list(range(10))
+    assert len(warnings) == 1
+
+
 def test_invalid_navigation_can_still_be_written_to_midi() -> None:
     score = stream.Score()
     part = stream.Part()
@@ -151,7 +165,8 @@ def test_expands_all_parts_with_one_navigation_route() -> None:
     source.measure(6).insert(0, repeat.DalSegnoAlCoda())
     source.measure(8).insert(0, repeat.Coda())
 
-    expanded, warnings = expand_navigation(score)
+    visual = NavigationPlan(8, segnos=(1,), commands=(NavigationCommand(5, "ds"),))
+    expanded, warnings = expand_navigation(score, visual)
 
     assert [len(list(part.getElementsByClass(stream.Measure))) for part in expanded.parts] == [11, 11]
     assert len(list(score.parts[0].getElementsByClass(stream.Measure))) == 8
@@ -163,3 +178,29 @@ def test_expands_all_parts_with_one_navigation_route() -> None:
         output = Path(directory) / "navigation.mid"
         expanded.write("midi", fp=str(output))
         assert output.stat().st_size > 0
+
+
+def test_voltas_play_on_the_initial_pass_then_dal_segno_reaches_coda():
+    score = stream.Score()
+    for base in (60, 36):
+        part = stream.Part()
+        score.insert(0, part)
+        for index in range(8):
+            measure = stream.Measure(index + 1)
+            measure.append(note.Note(base + index))
+            part.append(measure)
+        part.measure(2).leftBarline = bar.Repeat(direction="start")
+        part.measure(4).rightBarline = bar.Repeat(direction="end")
+        part.insert(0, spanner.RepeatBracket(part.measure(4), number=1))
+        part.insert(0, spanner.RepeatBracket(part.measure(5), number=2))
+    plan = NavigationPlan(
+        measure_count=8, segnos=(1,), coda_jumps=(2,), coda_targets=(6,),
+        commands=(NavigationCommand(5, "ds_al_coda"),),
+    )
+
+    playback, warnings = prepare_playback_score(score, plan)
+    expected = [0, 1, 2, 3, 1, 2, 4, 5, 1, 2, 6, 7]
+    for part, base in zip(playback.parts, (60, 36)):
+        assert [event.pitch.midi - base for event in part.recurse().notes] == expected
+    assert not list(playback.recurse().getElementsByClass(spanner.RepeatBracket))
+    assert any("12마디" in warning for warning in warnings)

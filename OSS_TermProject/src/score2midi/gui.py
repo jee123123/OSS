@@ -14,7 +14,7 @@ from pathlib import Path
 
 from music21 import converter, stream
 from PIL.ImageQt import ImageQt
-from PySide6.QtCore import QBuffer, QIODevice, QPointF, QSettings, QSignalBlocker, QSize, QThread, Qt, QUrl, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QSettings, QSignalBlocker, QSize, QStandardPaths, QThread, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -71,6 +71,7 @@ from score2midi.measure_retry import (
 )
 from score2midi.navigation import NavigationPlan
 from score2midi.preprocess import preprocess_page
+from score2midi.runtime_paths import bundled_audiveris
 
 
 def _result_summary(details: str) -> str:
@@ -170,10 +171,12 @@ class Score2MidiWindow(QMainWindow):
         self.resize(1050, 800)
 
         self.output_dir = Path.cwd() / "outputs"
+        if getattr(sys, "frozen", False):
+            documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+            self.output_dir = (Path(documents) if documents else Path.home()) / "Score2MIDI"
         self.settings = QSettings("Score2MIDI", "Score2MIDI")
-        self.audiveris = str(
-            self.settings.value("audiveris_path", "audiveris")
-        )
+        configured = str(self.settings.value("audiveris_path", ""))
+        self.audiveris = configured if Path(configured).is_file() else str(bundled_audiveris() or configured or "audiveris")
         self.current_output: Path | None = None
         self.result_score: stream.Score | None = None
         self.edit_draft: stream.Score | None = None
@@ -1392,6 +1395,8 @@ class Score2MidiWindow(QMainWindow):
                 self.current_output,
                 output,
                 self.result_bpm_input.value(),
+                notation=self.result_score,
+                navigation_plan=self.result_navigation_plan,
             )
         except Exception as error:
             QMessageBox.critical(self, "BPM 저장 실패", str(error))

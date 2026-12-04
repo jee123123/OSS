@@ -9,11 +9,15 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from music21 import converter, instrument, stream, tempo
-from PIL import Image, ImageChops
+from music21 import converter, instrument, stream
+from PIL import Image, ImageChops, ImageSequence
 
-from score2midi.beam_prefix import recover_leading_rest_beams
+from score2midi.articulation import set_score_tempo as _set_tempo
+from score2midi.accidental_recovery import recover_barline_accidentals
+from score2midi.beam_hooks import recover_partial_beams
+from score2midi.beam_prefix import recover_leading_rest_beams, verify_missing_eighth_rests
 from score2midi.beam_recovery import recover_unplaced_beamed_notes
+from score2midi.grace_recovery import recover_slashed_graces
 from score2midi.meter_recovery import recover_compound_meter
 from score2midi.navigation import NavigationPlan, prepare_playback_score
 from score2midi.navigation_vision import detect_navigation_plan
@@ -26,6 +30,8 @@ from score2midi.pitch_validation import verify_recognized_pitches
 from score2midi.rhythm_corrector import correct_rhythm
 from score2midi.timing_guard import stabilize_note_timing
 from score2midi.rhythm_recovery import recover_missing_short_notes
+from score2midi.rest_verification import verify_trailing_quarter_rests
+from score2midi.tail_recovery import recover_printed_tail
 
 NO_TIME_OFFSET_PATTERN = re.compile(
     r"\[[^\]]*#(?P<sheet>\d+)\].*?"
@@ -48,18 +54,6 @@ def _find_unplaced_chords(
     }
 
 
-def _set_tempo(score, bpm: int) -> None:
-    if not 20 <= bpm <= 300:
-        raise ValueError("BPM은 20에서 300 사이여야 합니다.")
-
-    for mark in list(
-        score.recurse().getElementsByClass(tempo.MetronomeMark)
-    ):
-        if mark.activeSite is not None:
-            mark.activeSite.remove(mark)
-    score.insert(0, tempo.MetronomeMark(number=bpm))
-
-
 def _force_piano(score) -> None:
     for part in score.parts:
         for detected in list(
@@ -70,11 +64,21 @@ def _force_piano(score) -> None:
         part.insert(0, instrument.Piano())
 
 
-def rewrite_midi_tempo(source: Path, output: Path, bpm: int) -> None:
-    if not source.is_file():
-        raise FileNotFoundError(source)
-    score = converter.parse(str(source))
-    _set_tempo(score, bpm)
+def rewrite_midi_tempo(
+    source: Path,
+    output: Path,
+    bpm: int,
+    *,
+    notation: stream.Score | None = None,
+    navigation_plan: NavigationPlan | None = None,
+) -> None:
+    if notation is None:
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        score = converter.parse(str(source))
+        _set_tempo(score, bpm)
+    else:
+        score, _ = prepare_playback_score(notation, navigation_plan, bpm=bpm)
     _force_piano(score)
     output.parent.mkdir(parents=True, exist_ok=True)
     score.write("midi", fp=str(output))
@@ -337,6 +341,7 @@ def convert_pages(
                 )
 
         recovered_chords = set()
+        prefix_warnings = []
         try:
             prefix_warnings, recovered_chords = recover_leading_rest_beams(
                 score, input_document, primary_musicxml
@@ -372,12 +377,56 @@ def convert_pages(
                 result, _ = _run_audiveris(image, work / "result", audiveris_command)
                 return converter.parse(str(result))
 
+        tail_warnings = []
+        try:
+            tail_warnings = recover_printed_tail(score, input_document, primary_musicxml, recognize_crop)
+            conversion_warnings.extend(tail_warnings)
+            conversion_warnings.extend(recover_barline_accidentals(
+                score, input_document, primary_musicxml, audiveris_command, recognize_crop,
+            ))
+        except (OSError, RuntimeError, ValueError, IndexError, StopIteration) as error:
+            conversion_warnings.append(f"세로줄 주변 보조 인식을 건너뛰었습니다. {error}")
+
+        if tail_warnings or prefix_warnings:
+            try:
+                with Image.open(input_document) as original:
+                    smaller = [
+                        page.resize((round(page.width * 0.75), round(page.height * 0.75)), Image.Resampling.LANCZOS)
+                        for page in ImageSequence.Iterator(original)
+                    ]
+                try:
+                    alternative_document = Path(temp_dir) / "score-smaller.tiff"
+                    smaller[0].save(alternative_document, save_all=True, append_images=smaller[1:], compression="tiff_lzw")
+                finally:
+                    for page in smaller:
+                        page.close()
+                alternative_xml, _ = _run_audiveris(alternative_document, Path(temp_dir) / "smaller", audiveris_command)
+                alternative = converter.parse(str(alternative_xml))
+                if len(score.parts) == len(alternative.parts):
+                    verified_rests = verify_missing_eighth_rests(alternative, alternative_document, alternative_xml)
+                    verified_rests.update(verify_trailing_quarter_rests(
+                        score, alternative, alternative_document, alternative_xml, audiveris_command,
+                    ))
+                    conversion_warnings.extend(recover_missing_short_notes(
+                        score, alternative, append_trailing=False, verified_rest_measures=verified_rests,
+                    ))
+            except (OSError, RuntimeError, ValueError, IndexError, StopIteration) as error:
+                conversion_warnings.append(f"다른 크기의 보조 인식을 건너뛰었습니다. {error}")
+
         try:
             conversion_warnings.extend(
                 recover_compound_meter(score, input_document, primary_musicxml, recognize_crop)
             )
         except (OSError, RuntimeError, ValueError, IndexError, StopIteration) as error:
             conversion_warnings.append(f"박자표 보조 인식을 건너뛰었습니다. {error}")
+
+        try:
+            conversion_warnings.extend(recover_partial_beams(score, input_document, primary_musicxml))
+            conversion_warnings.extend(
+                recover_slashed_graces(score, input_document, primary_musicxml, audiveris_command)
+            )
+        except (OSError, ValueError, IndexError, StopIteration) as error:
+            conversion_warnings.append(f"앞꾸밈음 보조 인식을 건너뛰었습니다. {error}")
 
         part_mapping, part_warnings = consolidate_split_piano_parts(score)
         conversion_warnings.extend(part_warnings)
@@ -452,6 +501,7 @@ def convert_pages(
         playback_score, navigation_warnings = prepare_playback_score(
             score,
             navigation_plan,
+            bpm=bpm,
         )
         conversion_warnings.extend(navigation_warnings)
         _force_piano(playback_score)

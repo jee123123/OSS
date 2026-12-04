@@ -355,7 +355,7 @@ def save_pitch_edit(
     apply_rhythm_gaps([(memo[id(voice)], gaps) for voice, gaps in plans])
     _set_tempo(edit, bpm)
     _force_piano(edit)
-    playback, _ = prepare_playback_score(edit, navigation_plan)
+    playback, _ = prepare_playback_score(edit, navigation_plan, bpm=bpm)
     _force_piano(playback)
 
     with TemporaryDirectory(prefix=".score2midi-edit-", dir=midi_output.parent) as directory:

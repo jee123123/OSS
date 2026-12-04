@@ -159,7 +159,9 @@ def midi_comparison(
     for event, count in expected.items():
         index = event.measure - 1
         start_tick = round((starts[index] + event.start) * ticks)
+        index = max(0, bisect_right(boundaries, start_tick) - 1)
         rounded[event._replace(
+            measure=index + 1,
             start=Fraction(start_tick - boundaries[index], ticks),
             length=Fraction(round(event.length * ticks), ticks),
         )] += count

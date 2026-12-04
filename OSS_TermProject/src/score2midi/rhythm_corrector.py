@@ -5,9 +5,10 @@ from fractions import Fraction
 
 from music21 import meter, stream
 
+from score2midi.articulation import GRACE_PLAYBACK_DURATION
+
 GRID_DIVISORS = (4, 3, 8)
 SNAP_TOLERANCE = Fraction(1, 32)
-GRACE_PLAYBACK_DURATION = Fraction(1, 8)
 ALLOWED_DURATIONS = frozenset(
     {
         Fraction(1, 8),

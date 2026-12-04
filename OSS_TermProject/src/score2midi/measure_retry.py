@@ -12,7 +12,9 @@ import tempfile
 from music21 import converter, meter, stream
 
 from score2midi.beam_layout import _measure_regions
+from score2midi.beam_hooks import recover_partial_beams
 from score2midi.cli import _force_piano, _run_audiveris, _set_tempo
+from score2midi.grace_recovery import recover_slashed_graces
 from score2midi.navigation import NavigationPlan, prepare_playback_score
 from score2midi.page_editor import PageSpec, load_page_image
 from score2midi.preprocess import preprocess_page
@@ -121,6 +123,8 @@ def recognize_measure_candidate(
         recognized, _ = _run_audiveris(document, directory / "audiveris", audiveris)
         candidate_score = converter.parse(str(recognized))
         verify_recognized_pitches(candidate_score, document, recognized)
+        recover_partial_beams(candidate_score, document, recognized)
+        recover_slashed_graces(candidate_score, document, recognized, audiveris)
         if len(candidate_score.parts) != len(current_score.parts):
             raise ValueError(
                 "재인식 결과의 오른손·왼손 구조가 기존 결과와 달라 "
@@ -225,7 +229,7 @@ def apply_retry_candidate(
         shutil.copy2(midi_output, midi_backup)
 
     score.write("musicxml", fp=str(current_musicxml))
-    playback, _ = prepare_playback_score(score, navigation_plan)
+    playback, _ = prepare_playback_score(score, navigation_plan, bpm=bpm)
     _force_piano(playback)
     playback.write("midi", fp=str(midi_output))
 
