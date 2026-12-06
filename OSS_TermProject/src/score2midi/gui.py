@@ -13,9 +13,10 @@ from fractions import Fraction
 from pathlib import Path
 
 from music21 import converter, stream
+from pypdfium2 import PdfiumError
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, QSettings, QSignalBlocker, QSize, QStandardPaths, QThread, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDragMoveEvent, QDropEvent, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -72,6 +73,9 @@ from score2midi.measure_retry import (
 from score2midi.navigation import NavigationPlan
 from score2midi.preprocess import preprocess_page
 from score2midi.runtime_paths import bundled_audiveris
+
+
+SCORE_FILE_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff")
 
 
 def _result_summary(details: str) -> str:
@@ -164,6 +168,53 @@ class MeasureRetryWorker(QThread):
             self.succeeded.emit(candidate)
 
 
+class ScoreFileList(QListWidget):
+    files_dropped = Signal(list)
+
+    @staticmethod
+    def _external_score_paths(event: QDropEvent) -> list[str]:
+        if not event.possibleActions() & Qt.DropAction.CopyAction:
+            return []
+        return [
+            url.toLocalFile()
+            for url in event.mimeData().urls()
+            if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in SCORE_FILE_EXTENSIONS
+        ]
+
+    def _accept_external_drag(self, event: QDragMoveEvent) -> None:
+        if self._external_score_paths(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.source() is self:
+            super().dragEnterEvent(event)
+        else:
+            self._accept_external_drag(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if event.source() is self:
+            super().dragMoveEvent(event)
+        else:
+            self._accept_external_drag(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.source() is self:
+            super().dropEvent(event)
+            return
+
+        paths = self._external_score_paths(event)
+        if not paths:
+            event.ignore()
+            return
+
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        self.files_dropped.emit(paths)
+
+
 class Score2MidiWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -187,7 +238,7 @@ class Score2MidiWindow(QMainWindow):
         self.review_status: dict[str, str] = {}
         self.preview_audio: QBuffer | None = None
 
-        self.file_list = QListWidget()
+        self.file_list = ScoreFileList()
         self.file_list.setViewMode(QListView.ViewMode.IconMode)
         self.file_list.setResizeMode(QListView.ResizeMode.Adjust)
         self.file_list.setMovement(QListView.Movement.Snap)
@@ -197,6 +248,7 @@ class Score2MidiWindow(QMainWindow):
         self.file_list.setIconSize(QSize(110, 145))
         self.file_list.setMinimumHeight(190)
         self.file_list.currentItemChanged.connect(self.show_page_preview)
+        self.file_list.files_dropped.connect(self._add_score_paths)
         self.original_preview = QLabel("원본 미리보기")
         self.processed_preview = QLabel("전처리 미리보기")
         self.preview_info = QLabel("페이지를 선택하세요.")
@@ -269,8 +321,7 @@ class Score2MidiWindow(QMainWindow):
         layout = QVBoxLayout()
         layout.addWidget(
             QLabel(
-                "다중 페이지 PDF 한 개 또는 순서대로 결합할 "
-                "이미지 여러 장을 추가하세요."
+                "탐색기에서 PDF 한 개 또는 이미지 여러 장을 아래 목록에 놓으세요."
             )
         )
         layout.addWidget(self.file_list)
@@ -430,37 +481,44 @@ class Score2MidiWindow(QMainWindow):
         return page
 
     def add_files(self) -> None:
+        patterns = " ".join(f"*{extension}" for extension in SCORE_FILE_EXTENSIONS)
         filenames, _ = QFileDialog.getOpenFileNames(
             self,
             "악보 선택",
             "",
-            "악보 파일 (*.pdf *.png *.jpg *.jpeg *.tif *.tiff)",
+            f"악보 파일 ({patterns})",
         )
+        self._add_score_paths(filenames)
+
+    def _add_score_paths(self, filenames: list[str]) -> None:
         existing = {
             self.file_list.item(i).data(Qt.ItemDataRole.UserRole).source.resolve()
             for i in range(self.file_list.count())
         }
         for filename in filenames:
             path = Path(filename)
-            if path.resolve() in existing:
+            if path.suffix.lower() not in SCORE_FILE_EXTENSIONS:
                 continue
             try:
-                specs = pages_for_file(path)
-            except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "악보 열기 실패", str(error))
+                source = path.resolve()
+                if source in existing:
+                    continue
+                items = [self._make_page_item(spec) for spec in pages_for_file(source)]
+            except (OSError, ValueError, PdfiumError) as error:
+                QMessageBox.warning(self, "악보 열기 실패", f"{path.name}\n{error}")
                 continue
-            for spec in specs:
-                self.add_page_item(spec)
-            existing.add(path.resolve())
+            for item in items:
+                self.file_list.addItem(item)
+            existing.add(source)
         if self.file_list.count() and self.file_list.currentRow() < 0:
             self.file_list.setCurrentRow(0)
 
-    def add_page_item(self, spec: PageSpec) -> None:
+    def _make_page_item(self, spec: PageSpec) -> QListWidgetItem:
         item = QListWidgetItem(spec.label)
         item.setData(Qt.ItemDataRole.UserRole, spec)
         item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.update_page_item(item)
-        self.file_list.addItem(item)
+        return item
 
     def update_page_item(self, item: QListWidgetItem) -> None:
         spec = item.data(Qt.ItemDataRole.UserRole)
@@ -644,6 +702,7 @@ class Score2MidiWindow(QMainWindow):
 
     def set_controls_enabled(self, enabled: bool) -> None:
         for widget in (
+            self.file_list,
             self.add_button,
             self.remove_button,
             self.move_up_button,
