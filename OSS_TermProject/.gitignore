@@ -11,6 +11,7 @@ dist/
 # Generated conversion output
 outputs/
 *.mid
+!docs/demo-score.mid
 *.mxl
 *.omr
 

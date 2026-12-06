@@ -1,6 +1,46 @@
 # Score2MIDI
 
-악보 이미지에서 MIDI와 MusicXML 파일을 만드는 오픈소스 도구입니다. Audiveris로 악보를 판독한 뒤, `music21`로 변환 결과를 생성합니다.
+PDF와 이미지 악보를 MIDI와 MusicXML로 변환하는 오픈소스 도구입니다. Audiveris로 악보를 판독하고 `music21`로 변환 결과를 생성합니다.
+
+**프로젝트 라이선스** [MIT License](LICENSE) · **외부 구성 요소** [제3자 라이선스 및 출처](THIRD_PARTY_NOTICES.md)
+
+## Windows에서 설치하기
+
+1. [GitHub Releases](https://github.com/jee123123/OSS/releases)를 엽니다.
+2. `v0.1.0`의 **Assets**에서 `Score2MIDI-0.1.0-Windows-x64-Setup.exe`를 받습니다.
+3. 설치 파일을 실행한 뒤 시작 메뉴에서 **Score2MIDI**를 엽니다.
+
+Windows x64용입니다. Python, Java, Audiveris가 설치 파일에 포함되어 있습니다.
+
+## 악보 변환하기
+
+1. PDF 한 개 또는 이미지 여러 장을 악보 목록에 끌어다 놓습니다. **악보 추가** 버튼으로 파일을 고를 수도 있습니다.
+2. PDF는 페이지별로 펼쳐집니다. 원본과 전처리 미리보기를 확인하고, 페이지 순서를 바꾸거나 필요 없는 페이지를 삭제하거나 90도 회전할 수 있습니다.
+3. **변환 시작**을 누릅니다. 설치본은 기본적으로 `문서/Score2MIDI`에 피아노 MIDI와 MusicXML을 저장합니다. **저장 폴더 선택**으로 경로를 바꿀 수 있습니다.
+
+이미지는 PNG, JPG, JPEG, TIF, TIFF를 지원합니다. 한 번의 변환에는 PDF 한 개 또는 이미지 여러 장을 사용합니다.
+
+## 변환 시연
+
+8분쉼표와 빔으로 연결된 짧은 음표가 들어 있는 자작 샘플을 변환한 화면입니다. 같은 악보를 앱에 넣어 따라 해 볼 수 있습니다.
+
+[샘플 악보](tests/recognition_scores/02-eighth-rest-and-beams.png) · [변환 결과 MIDI](docs/demo-score.mid)
+
+**악보 추가 및 미리보기**
+
+![샘플 악보를 추가한 뒤 원본과 전처리 미리보기를 확인하는 화면](docs/demo-input.png)
+
+**변환 결과와 문제 마디 검토**
+
+![변환된 MIDI와 MusicXML을 열고 문제 마디와 보고서를 검토하는 화면](docs/demo-result.png)
+
+## 변환 결과 검토하기
+
+1. 문제 마디 목록에서 마디를 선택하고 **선택 마디 듣기**로 확인합니다.
+2. **선택 마디 400DPI 재인식**을 시도하거나, **음표·박자 수정**에서 계이름, 시작 위치, 길이를 직접 수정합니다.
+3. 마디별 수정 내용을 보관한 뒤 **전체 수정본 저장**을 눌러 MIDI와 MusicXML로 내보냅니다.
+
+결과 화면에서 **새 BPM으로 저장**으로 재생 속도를 바꾼 MIDI를 만들 수 있습니다. 내장 재생이 지원되지 않는 환경에서는 **MIDI 열기**를 눌러 시스템 기본 앱에서 재생할 수 있습니다.
 
 ## 작동 방식
 
@@ -8,35 +48,34 @@
 2. Audiveris가 MusicXML을 내보냅니다.
 3. Score2MIDI가 보정된 MusicXML과 MIDI 파일을 함께 저장합니다.
 
-PDF는 먼저 300 DPI로 한 번 인식하며, 박자 위치 오류가 발견되거나 마지막 오선 보정이 필요한 경우에만 400 DPI 보조 인식을 한 번 추가합니다. 따라서 Audiveris는 최대 두 번 실행됩니다.
+PDF는 먼저 300 DPI로 인식합니다. 박자 위치 오류나 마지막 오선 누락 등을 확인할 때는 400 DPI 보조 인식을 추가할 수 있습니다.
 
 인식 결과는 원본 악보의 품질과 표기 방식에 따라 달라질 수 있습니다. 특히 낮은 해상도나 흐린 이미지는 판독 결과가 부정확하거나 처리되지 않을 수 있습니다.
 
-## 준비물
+## 소스에서 실행하기
 
-- Python 3.10 이상
-- [Audiveris](https://github.com/Audiveris/audiveris): 현재 명령줄 버전에서는 별도로 설치해야 합니다. 이 저장소에는 Audiveris 실행 파일이 포함되어 있지 않습니다.
+소스에서 실행하려면 Python 3.10 이상과 [Audiveris](https://github.com/Audiveris/audiveris)를 설치합니다.
 
-## 설치
+### 설치
 
-프로젝트 폴더에서 가상환경을 만들고 활성화한 다음 Score2MIDI를 설치합니다.
+저장소의 `OSS_TermProject` 폴더에서 가상환경을 만들고 활성화한 다음 Score2MIDI를 설치합니다.
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 python -m pip install -e .
 ```
 
-## GUI 실행
+### GUI 실행
 
-GUI 기능을 사용할 때는 선택 의존성을 설치한 다음 실행합니다. GUI는 다중 페이지 PDF 한 개를 페이지별 썸네일로 표시하며, 드래그나 버튼으로 순서를 변경하고 필요 없는 페이지를 삭제하거나 90도 회전할 수 있습니다. 선택한 페이지의 원본과 전처리 결과도 나란히 확인할 수 있습니다. 이미지 여러 장도 같은 방식으로 정리해 MIDI와 MusicXML 파일로 저장합니다. PDF와 이미지 파일은 함께 사용할 수 없습니다. 생성되는 MIDI의 악기 음색은 피아노로 지정됩니다. 변환 후 결과 화면에서 MIDI를 재생하고, 결과 파일과 폴더를 열거나 BPM을 바꾼 새 MIDI를 저장할 수 있습니다.
+GUI와 내장 음표 인식 모델에 필요한 선택 의존성을 설치한 다음 실행합니다.
 
 ```powershell
 python -m pip install -e ".[gui,ml]"
 score2midi-gui
 ```
 
-GUI를 처음 사용할 때 `Audiveris 선택` 버튼을 눌러 `Audiveris.exe`를 지정하세요. 선택한 경로는 사용자 설정에 저장되어 다음 실행부터 자동으로 사용됩니다. 아직 Audiveris를 포함한 설치 패키지는 제공하지 않습니다.
+소스에서 GUI를 실행할 때는 **Audiveris 선택** 버튼으로 설치된 `Audiveris.exe`를 지정할 수 있습니다. 선택한 경로는 다음 실행에도 사용됩니다.
 
 내장 PyTorch 모델은 자동으로 사용됩니다. 모델이 90% 이상 확신한 비음표 후보만 빔 복구에서 제외하며, 확신이 낮으면 기존 OpenCV 결과를 그대로 사용합니다. 모델이나 PyTorch를 불러오지 못해도 기존 방식으로 변환을 계속하고 세부 내용을 결과 `.txt` 파일에 기록합니다.
 
@@ -78,9 +117,9 @@ python -m score2midi.note_classifier "training_data" "models/notehead.pt"
 python -m score2midi.dataset_reviewer "training_data" --model "models/notehead.pt"
 ```
 
-## 사용법
+## 명령줄 사용
 
-Windows에서 Audiveris를 기본 경로에 설치한 경우:
+Windows에서 Audiveris를 기본 경로에 설치했다면 아래처럼 실행합니다.
 
 ```powershell
 score2midi path\to\score.png outputs\score.mid --audiveris "C:\Program Files\Audiveris\Audiveris.exe"
@@ -122,7 +161,7 @@ python -m score2midi.recognition_check --audiveris "C:\Program Files\Audiveris\A
 
 이 저장소의 Score2MIDI 코드는 MIT License로 배포합니다. 자세한 내용은 [LICENSE](LICENSE)를 확인하세요.
 
-Audiveris와 Python 의존성은 각자의 라이선스로 배포됩니다. 구성 요소와 라이선스 정보는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 정리했습니다.
+Windows 설치본에는 Audiveris 5.11.0(GNU AGPL-3.0)이 별도 프로그램으로 포함됩니다. PySide6·Qt와 다른 외부 라이브러리에도 각 구성 요소의 라이선스가 적용됩니다. 외부 구성 요소가 맡는 역할과 원본 프로젝트 링크는 [제3자 고지](THIRD_PARTY_NOTICES.md)에 정리했습니다.
 
-향후 Windows 데스크톱 배포판은 사용자가 Audiveris를 따로 설치하지 않아도 되도록 Audiveris를 별도 프로그램으로 함께 제공하는 방향으로 구성할 계획입니다. 현재는 설치 패키지가 제공되지 않으므로, 위 명령줄 사용법대로 Audiveris를 별도로 설치해야 합니다. Audiveris를 포함한 배포판을 만들 때는 포함한 정확한 버전, 해당 버전의 소스 코드와 라이선스 고지를 함께 제공합니다.
+설치 폴더의 `WINDOWS-NOTICES.md`와 `licenses/`에서 배포본의 라이선스 원문과 소스 위치를 확인할 수 있습니다. `Score2MIDI-0.1.0-source.zip`과 `audiveris-5.11.0-source.zip`은 각각 설치본에 대응하는 Score2MIDI 및 Audiveris 소스입니다. 설치 파일과 함께 두 소스 파일을 제공하는 위치는 [GitHub Releases](https://github.com/jee123123/OSS/releases)입니다.
 
